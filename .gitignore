@@ -1,0 +1,12 @@
+bcmprobe
+bcmfw
+bcmscan
+airtest
+airport.device
+*.o
+*.log
+specs/
+firmware/
+firmware-src/
+ref-prism2/
+ref-api/

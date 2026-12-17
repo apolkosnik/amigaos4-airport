@@ -93,8 +93,6 @@ optional.
 | `AIRPORT_GMODE=0` | Join with 802.11b rates only (default 802.11g). |
 | `AIRPORT_ACI=0` | No adjacent channel interference mitigation (default on). |
 | `AIRPORT_PIO=1` | Receive by PIO instead of DMA. |
-| `AIRPORT_TRACE=1` | Log one line per received frame addressed to us (up to 2000 lines). |
-| `AIRPORT_DMAHIGH=1` | Test only: put the receive buffers above 1 GB, to check the PIO fallback. |
 
 The card's DMA reaches only the first 1 GB of memory: the BCM4306 has no
 address extension bits (checked as the spec describes, by writing them and

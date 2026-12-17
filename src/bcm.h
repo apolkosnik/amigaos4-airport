@@ -181,9 +181,7 @@ struct bcm {
     int8 lo_i, lo_q;                    /* measured LO control pair */
     uint16 lo_f0, lo_f1;                /* feedthrough at 0,0 and at the result */
     uint16 lo_pga, lo_lna, lo_trsw;     /* last gain values used for measuring */
-    BOOL lo_skip;                       /* test: leave the LO at 0,0 */
     BOOL aci;                           /* adjacent channel interference mitigation on */
-    BOOL gainfix;                       /* spec TR bits + 0x811/0x812 around the gain dummy TX */
     uint16 aci_save[24];
     int16 nrssi[2];
     int32 nrssislope;

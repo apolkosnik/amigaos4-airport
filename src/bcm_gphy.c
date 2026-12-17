@@ -102,17 +102,13 @@ static void default_txpower(struct bcm *b, uint16 *bb, uint16 *rf, uint16 *tx1)
 
 /* ---- gains --------------------------------------------------------------- */
 
-/* spec AllGains / OriginalGains: CCK dummy transmission with PHY 0x811 bit 2 set, 0x812 bit 2 clear */
+/* The spec's AllGains / OriginalGains set PHY 0x811 bit 2 and clear 0x812
+ * bit 2 around the dummy transmission, and set the TR bits of 0x4A2 like
+ * those of 0x4A0/0x4A1. On the Mac mini that measured worse (76-78% instead
+ * of 84-85% of frames received on the first try), so neither is done. */
 static void gain_dummy_tx(struct bcm *b)
 {
-    uint16 r811, r812;
-    if (!b->gainfix) { bcm_dummy_tx(b); return; }
-    r811 = phy_rd(b, 0x811); r812 = phy_rd(b, 0x812);
-    phy_wr(b, 0x812, r812 & 0xFFFB);
-    phy_wr(b, 0x811, r811 | 0x0004);
     bcm_dummy_tx(b);
-    phy_wr(b, 0x811, r811);
-    phy_wr(b, 0x812, r812);
 }
 
 static void all_gains(struct bcm *b, uint16 first, uint16 second, int16 third)
@@ -124,7 +120,7 @@ static void all_gains(struct bcm *b, uint16 first, uint16 second, int16 third)
         uint16 v = ((uint16)third << 14) | ((uint16)third << 6);
         phy_maskset(b, 0x4A0, 0xBFBF, v);
         phy_maskset(b, 0x4A1, 0xBFBF, v);
-        phy_maskset(b, 0x4A2, 0xBFBF, b->gainfix ? ((uint16)third << 6) : v);   /* spec TR Bits: all gains */
+        phy_maskset(b, 0x4A2, 0xBFBF, v);
     }
     gain_dummy_tx(b);
 }
@@ -137,7 +133,7 @@ static void original_gains(struct bcm *b)
     for (i = lo; i < lo + 16; i++) bcm_ilt_write(b, base + i, i - lo);
     phy_maskset(b, 0x4A0, 0xBFBF, 0x4040);
     phy_maskset(b, 0x4A1, 0xBFBF, 0x4040);
-    phy_maskset(b, 0x4A2, 0xBFBF, b->gainfix ? 0x4040 : 0x4000);            /* spec TR Bits: original gains */
+    phy_maskset(b, 0x4A2, 0xBFBF, 0x4000);
     gain_dummy_tx(b);
 }
 
@@ -972,14 +968,14 @@ void bcm_gphy_init(struct bcm *b)
         phy_or(b, 0x801, 0x80);
         phy_or(b, 0x43E, 0x4);
     }
-    if (b->gmode && !b->lo_skip) loopback_gain(b);
+    if (b->gmode) loopback_gain(b);
     if (b->radio_rev != 8) {
         if (b->rcc == 0xFFFF) b->rcc = radio2050_calibrate(b);
         rad_wr(b, 0x78, b->rcc);
     }
     b->lo_ctl = 0;
     if (b->radio_rev != 8) rad_and(b, 0x52, 0xFFF0);   /* TXCTL2 = 0 */
-    if (b->gmode && !b->lo_skip) lo_measure_g(b);
+    if (b->gmode) lo_measure_g(b);
     if (b->gmode) {
         phy_wr(b, 0x810, b->lo_ctl);
         phy_wr(b, 0x80F, 0x8078);

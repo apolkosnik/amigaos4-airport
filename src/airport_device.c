@@ -18,20 +18,11 @@
  *   AIRPORT_DEBUG=1           write a log (RAM:airport.log unless AIRPORT_LOG is set)
  *   AIRPORT_LOG=<file>        log file
  *   AIRPORT_FIRMWARE=<dir>    firmware directory (default DEVS:Firmware/b43)
- *   AIRPORT_SSID=<name>       join this network without WirelessManager (testing)
  *   AIRPORT_RATE=<n>          fixed data rate in 500 kbit/s units (default: rate control)
- *   AIRPORT_IEFMT=<n>         S2INFO_InfoElements format, see ie_blob()
- *   AIRPORT_NOLO=1            skip the LO calibration (test)
+ *   AIRPORT_MAXRATE=<n>       offer OFDM rates only up to n (500 kbit/s units)
  *   AIRPORT_GMODE=0           offer only the CCK rates when associating (default: 802.11g)
- *   AIRPORT_ACI=0             no adjacent channel interference mitigation (default on;
- *                             also switchable at run time)
- *   AIRPORT_MAXRATE=<n>       advertise OFDM rates only up to n (500 kbit/s units)
+ *   AIRPORT_ACI=0             no adjacent channel interference mitigation (default on)
  *   AIRPORT_PIO=1             receive by PIO instead of DMA (default DMA)
- *   AIRPORT_DMAHIGH=1         test: put the RX DMA memory above 1 GB
- *   AIRPORT_ACKMAP=0          keep the microcode's ACK rate maps (test)
- *   AIRPORT_GAINFIX=1         spec TR bits around the gain dummy TX (measured worse)
- *   AIRPORT_TRACE=1           log a line per received frame for us (2000 lines)
- *   AIRPORT_TXPWR, AIRPORT_LO, AIRPORT_KEEPBAD, AIRPORT_ANT: test knobs, see runtime_knobs()
  */
 
 #include <exec/exec.h>
@@ -62,8 +53,8 @@
 
 #define DEVNAME   "airport.device"
 #define VERSION   0
-#define REVISION  48
-#define VSTRING   "airport.device 0.48 (17.12.2026)"
+#define REVISION  49
+#define VSTRING   "airport.device 0.49 (17.12.2026)"
 
 #define ETH_HLEN       14
 #define ETH_MTU        1500
@@ -74,6 +65,7 @@
 #define SCAN_DWELL_MS  110
 #define JOIN_TIMEOUT   300
 #define BEACON_LOSS_MS 10000
+#define BSSID_SLOT     3        /* MAC address match slot for our BSSID */
 #define TX_SLOTS       64
 #define RC_MAX         12
 #define RC_NONE        0xFF
@@ -203,20 +195,9 @@ struct AUnit
     uint8 slot_ri[TX_SLOTS], slot_fi[TX_SLOTS];
     uint32 tx_ok, tx_noack;
     uint8 gmode, bssid_set[6];
-    uint32 tt_left, tt_total, tt_tries, tt_stamp; BOOL tt_active;
-    uint32 beac_on, beac_force, bssid_idx, last_alive, d_seen_r, d_seen_d;
-    uint32 d_beacons, d_tim, last_null, d_nulls; int32 d_awake; uint32 d_promisc, d_trace, d_tracen;
-    uint32 d_us_small, d_us_big, d_us_rate[16], d_maxlen, d_keepbad;
-    /* profile, PPC time base ticks: rx PIO (all / big frames), CCMP, deliver, tx PIO, busy */
-    uint32 pf_pio, pf_pion, pf_piob, pf_piobn, pf_dec, pf_decn, pf_del, pf_deln, pf_enc, pf_encn,
-           pf_txp, pf_txpn, pf_busy, pf_wakes, pf_t0, pf_rxp, pf_drain, pf_disp;
-    uint32 d_good_rate[13], d_bad_rate[13], d_short_pre;
-    /* AIRPORT_KEEPBAD: corrupt copy of a frame to us, diffed against its good retry */
-    uint8 eb_buf[1600]; uint16 eb_len, eb_seq, eb_h3; uint8 eb_plcp; BOOL eb_valid;
-    uint32 eb_pairs, eb_unmatched, eb_bins[16], eb_bits;
-    uint32 d_rx, d_rxbig, d_dup, d_tx, d_txbig, d_txbig_ok, d_txbig_noack, d_lastst, d_rxfrm, d_rxbadhdr;
+    uint32 beac_on, last_alive, last_null;
+    uint32 d_rx, d_dup;                 /* data frames to us, duplicates dropped (log) */
 
-    uint8 iefmt;
     uint8 rxbuf[2400], txframe[2400], txbuf[2600], ethbuf[1600];
     uint16 rxhdr[RXHDR_WORDS];
 };
@@ -274,8 +255,6 @@ static void new_list(struct MinList *l)
 #define LIST_EMPTY(l)  ((l)->mlh_TailPred == (struct MinNode *)(l))
 #define FOR_LIST(l, n, nx) for ((n) = (APTR)(l)->mlh_Head; ((nx) = (APTR)((struct MinNode *)(n))->mln_Succ); (n) = (nx))
 
-static inline uint32 tb(void) { uint32 v; __asm__ volatile ("mftb %0" : "=r"(v)); return v; }
-
 static void VARARGS68K logv(const char *fmt, ...)
 {
     va_list ap;
@@ -304,22 +283,6 @@ static uint32 parse_num(const char *s)
 }
 
 /* "a,b,c" or "a b c", signed; returns how many numbers were read */
-static int parse_list(const char *s, int32 *v, int n)
-{
-    int i = 0;
-    while (*s && i < n)
-    {
-        BOOL neg = FALSE, any = FALSE;
-        int32 x = 0;
-        while (*s == ' ' || *s == ',') s++;
-        if (*s == '-') { neg = TRUE; s++; }
-        while (*s >= '0' && *s <= '9') { x = x * 10 + (*s++ - '0'); any = TRUE; }
-        if (!any) break;
-        v[i++] = neg ? -x : x;
-    }
-    return i;
-}
-
 static BOOL get_env(const char *name, char *buf, int32 size)
 {
     return IDOS && IDOS->GetVar(name, buf, size, GVF_GLOBAL_ONLY) > 0;
@@ -359,7 +322,6 @@ static int32 irq_handler(struct ExceptionContext *ctx, struct ExecBase *sysbase,
     if (r) bcm_wr32(b, D11_INTR, r);
     if (d) bcm_wr32(b, 0x20, d);
     u->irq_reason |= r;
-    u->d_seen_r |= r; u->d_seen_d |= d;
     u->irq_dma |= d;
     u->irq_count++;
     IExec->Signal(u->task, 1UL << u->irq_sig);
@@ -649,20 +611,6 @@ static void tx_status_drain(struct AUnit *u)
                 rc_status(u, u->slot_ri[s], u->slot_fi[s], st.status >> 12, (st.status & 2) != 0);
                 if (st.status & 2) u->tx_ok++;
                 else u->tx_noack++;
-                if (u->slot_len[s] > 1000)
-                {
-                    u->d_lastst = st.status;
-                    if (st.status & 2) u->d_txbig_ok++; else u->d_txbig_noack++;
-                    u->tt_tries += st.status >> 12;
-                    if (u->tt_left == 0 && u->tt_active && u->d_txbig_ok + u->d_txbig_noack >= u->tt_total)
-                    {
-                        LOG("txtest done: rate %ld, %ld frames: ack %ld noack %ld, tries %ld (%ld.%02ld per frame)\n",
-                            u->rc_fixed ? u->data_rate : (uint32)u->rc_rate[u->rc_best],
-                            u->tt_total, u->d_txbig_ok, u->d_txbig_noack, u->tt_tries,
-                            u->tt_tries / u->tt_total, (u->tt_tries % u->tt_total) * 100 / u->tt_total);
-                        u->tt_active = FALSE;
-                    }
-                }
             }
             u->slot_kind[s] = TK_FREE;
         }
@@ -693,13 +641,12 @@ static BOOL tx_frame(struct AUnit *u, const uint8 *frame, uint32 len, uint32 rat
     if (!tx_room(u, len)) return FALSE;
     do { cookie = ++u->cookie; } while (cookie == 0xFFFF || cookie == 0);
     total = bcm_build_tx2(&u->hw, u->txbuf, frame, len, rate, fbrate, cookie);
-    { uint32 t0 = tb(); int32 r = bcm_pio_tx(&u->hw, u->txbuf, total); u->pf_txp += tb() - t0; u->pf_txpn++; if (r < 0) return FALSE; }
+    if (bcm_pio_tx(&u->hw, u->txbuf, total) < 0) return FALSE;
     s = cookie % TX_SLOTS;
     u->slot_kind[s] = kind;
     u->slot_len[s] = total;
     u->slot_ri[s] = kind == TK_DATA ? u->tx_ri : RC_NONE;
     u->slot_fi[s] = kind == TK_DATA ? u->tx_fi : RC_NONE;
-    if (kind == TK_DATA) { u->d_tx++; if (total > 1000) u->d_txbig++; }
     if (!u->out_frames) u->out_since = u->now;
     u->out_frames++;
     u->out_bytes += total;
@@ -743,40 +690,12 @@ static void send_auth(struct AUnit *u)
     tx_frame(u, f, n, RATE_CCK_1M, RATE_CCK_1M, TK_MGMT);
 }
 
-/* RSN IE for the env-var test mode: one pairwise cipher (CCMP), PSK */
-static uint32 build_rsn_ie(const struct bss *s, uint8 *ie)
-{
-    uint32 i;
-    uint8 group = 4;
-    for (i = 0; i + 2 <= s->ies_len; i += 2 + s->ies[i + 1])
-        if (s->ies[i] == 48 && s->ies[i + 1] >= 6) group = s->ies[i + 7];
-    ie[0] = 48; ie[1] = 20;
-    ie[2] = 1; ie[3] = 0;
-    ie[4] = 0x00; ie[5] = 0x0F; ie[6] = 0xAC; ie[7] = group;
-    ie[8] = 1; ie[9] = 0; ie[10] = 0x00; ie[11] = 0x0F; ie[12] = 0xAC; ie[13] = 4;
-    ie[14] = 1; ie[15] = 0; ie[16] = 0x00; ie[17] = 0x0F; ie[18] = 0xAC; ie[19] = 2;
-    ie[20] = 0; ie[21] = 0;
-    return 22;
-}
-
-static BOOL bss_has_ie(const struct bss *s, uint8 id)
-{
-    uint32 i;
-    for (i = 0; i + 2 <= s->ies_len; i += 2 + s->ies[i + 1])
-        if (s->ies[i] == id) return TRUE;
-    return FALSE;
-}
-
 static void send_assoc(struct AUnit *u)
 {
     uint8 f[256];
     uint32 n = mgmt_hdr(u, f, 0, u->cur.bssid, u->cur.bssid);
     uint16 cap = 0x0001 | (u->cur.cap & (u->gmode ? 0x0420 : 0x0020));   /* ESS, short preamble/slot if offered */
-    {
-        char eb[8];
-        if (get_env("AIRPORT_NOSHORTPRE", eb, sizeof(eb)) && eb[0] == '1') cap &= ~0x0020;   /* test: long preamble only */
-        LOG("assoc: capabilities %04lx\n", (uint32)cap);
-    }
+    LOG("assoc: capabilities %04lx\n", (uint32)cap);
     f[2] = 0x3A; f[3] = 0x01;
     f[n++] = cap & 0xFF; f[n++] = cap >> 8;
     f[n++] = 10; f[n++] = 0;                               /* listen interval */
@@ -786,7 +705,7 @@ static void send_assoc(struct AUnit *u)
     /* the OFDM rates, unless AIRPORT_GMODE=0 (CCK only) */
     if (u->gmode)
     {
-        /* AIRPORT_MAXRATE=<n>: advertise no OFDM rate above n (500 kbit/s units; test) */
+        /* AIRPORT_MAXRATE=<n>: offer no OFDM rate above n (500 kbit/s units) */
         char eb[8];
         uint32 max = get_env("AIRPORT_MAXRATE", eb, sizeof(eb)) ? parse_num(eb) : 108, i, k = n;
         f[n++] = 0x32; f[n++] = 0;
@@ -797,10 +716,6 @@ static void send_assoc(struct AUnit *u)
     if (u->wpa_ie_len)
     {
         memcpy(f + n, u->wpa_ie, u->wpa_ie_len); n += u->wpa_ie_len;
-    }
-    else if ((u->cur.cap & 0x10) && bss_has_ie(&u->cur, 48))
-    {
-        n += build_rsn_ie(&u->cur, f + n);                 /* test mode only */
     }
     log_hex("assoc req", f, n);
     tx_frame(u, f, n, RATE_CCK_1M, RATE_CCK_1M, TK_MGMT);
@@ -836,10 +751,8 @@ static BOOL tx_data(struct AUnit *u, const uint8 *dst, uint16 type, const uint8 
     if (o) { if (!buf_copy(o->tx_copy, f + n, (APTR)data, dlen)) { *bad = TRUE; return TRUE; } }
     else memcpy(f + n, data, dlen);
     n += dlen;
-    if (u->ptk.set && u->ptk.type == S2ENC_CCMP)
-    { uint32 t0 = tb(); n = ccmp_encrypt(&u->ptk.aes, 0, ++u->tx_pn, f, n); u->pf_enc += tb() - t0; u->pf_encn++; }
-    else if (u->ptk.set && u->ptk.type == S2ENC_TKIP)
-    { uint32 t0 = tb(); n = tkip_encrypt(&u->ptk.tkip, 0, ++u->tx_pn, f, n); u->pf_enc += tb() - t0; u->pf_encn++; }
+    if (u->ptk.set && u->ptk.type == S2ENC_CCMP) n = ccmp_encrypt(&u->ptk.aes, 0, ++u->tx_pn, f, n);
+    else if (u->ptk.set && u->ptk.type == S2ENC_TKIP) n = tkip_encrypt(&u->ptk.tkip, 0, ++u->tx_pn, f, n);
     rc_pick(u);
     if (!tx_frame(u, f, n, u->tx_ri == RC_NONE ? u->data_rate : u->rc_rate[u->tx_ri],
                   u->tx_fi == RC_NONE ? u->data_fbrate : u->rc_rate[u->tx_fi], TK_DATA)) return FALSE;
@@ -903,18 +816,10 @@ static void note_bss(struct AUnit *u, const uint8 *f, uint32 len, int32 jssi)
 /* ---------------------------------------------------------------------- */
 /* Tag lists for WirelessManager                                          */
 
-/* S2INFO_InfoElements: format 0 = UWORD length (big endian) then the
-   elements; 1 = the elements only. Which one WirelessManager expects is
-   not documented; the log shows what it does with the results. */
-static APTR ie_blob(struct AUnit *u, APTR pool, const struct bss *s)
+/* S2INFO_InfoElements: a UWORD length (big endian), then the elements */
+static APTR ie_blob(APTR pool, const struct bss *s)
 {
     uint8 *p;
-    if (u->iefmt == 1)
-    {
-        if (!(p = IExec->AllocPooled(pool, s->ies_len + 2))) return NULL;
-        memcpy(p, s->ies, s->ies_len);
-        return p;
-    }
     if (!(p = IExec->AllocPooled(pool, s->ies_len + 2))) return NULL;
     p[0] = s->ies_len >> 8; p[1] = s->ies_len & 0xFF;
     memcpy(p + 2, s->ies, s->ies_len);
@@ -953,7 +858,7 @@ static struct TagItem *bss_tags(struct AUnit *u, APTR pool, const struct bss *s,
     t[n].ti_Tag = S2INFO_Noise;          t[n++].ti_Data = (Tag)-95;
     t[n].ti_Tag = S2INFO_Band;           t[n++].ti_Data = S2BAND_G;
     t[n].ti_Tag = S2INFO_PortType;       t[n++].ti_Data = (s->cap & 2) ? S2PORT_ADHOC : S2PORT_MANAGED;
-    t[n].ti_Tag = S2INFO_InfoElements;   t[n++].ti_Data = (Tag)ie_blob(u, pool, s);
+    t[n].ti_Tag = S2INFO_InfoElements;   t[n++].ti_Data = (Tag)ie_blob(pool, s);
     if ((rsn = rsn_blob(pool, s))) { t[n].ti_Tag = S2INFO_WPAInfo; t[n++].ti_Data = (Tag)rsn; }
     if (withaid) { t[n].ti_Tag = S2INFO_AssocID; t[n++].ti_Data = u->aid; }
     t[n].ti_Tag = TAG_DONE; t[n].ti_Data = 0;
@@ -1143,13 +1048,13 @@ static void send_null(struct AUnit *u);
 static void filter_update(struct AUnit *u)
 {
     struct bcm *b = &u->hw;
-    uint32 want = u->scanning || u->jstate != J_RUN || u->beac_force;
+    uint32 want = u->scanning || u->jstate != J_RUN;
     if (u->jstate == J_RUN && memcmp(u->bssid_set, u->cur.bssid, 6))
     {
         memcpy(u->bssid_set, u->cur.bssid, 6);
-        bcm_set_macfilter(b, u->bssid_idx, u->cur.bssid);
+        bcm_set_macfilter(b, BSSID_SLOT, u->cur.bssid);
         LOG("filter: BSSID %02lx:%02lx:%02lx:%02lx:%02lx:%02lx in match slot %ld\n", (uint32)u->cur.bssid[0], (uint32)u->cur.bssid[1],
-            (uint32)u->cur.bssid[2], (uint32)u->cur.bssid[3], (uint32)u->cur.bssid[4], (uint32)u->cur.bssid[5], (uint32)u->bssid_idx);
+            (uint32)u->cur.bssid[2], (uint32)u->cur.bssid[3], (uint32)u->cur.bssid[4], (uint32)u->cur.bssid[5], (uint32)BSSID_SLOT);
     }
     if (want != u->beac_on)
     {
@@ -1228,7 +1133,6 @@ static void send_null(struct AUnit *u)
     memcpy(f + 4, u->cur.bssid, 6);
     memcpy(f + 10, u->cur_addr, 6);
     memcpy(f + 16, u->cur.bssid, 6);
-    u->d_nulls++;
     tx_frame(u, f, 24, RATE_CCK_1M, RATE_CCK_1M, TK_MGMT);
 }
 
@@ -1293,7 +1197,6 @@ static void rx_mgmt(struct AUnit *u, uint8 *f, uint32 len, int32 jssi)
             {
                 /* TIM: does the AP hold frames for our AID (= thinks we sleep)? */
                 uint32 i = 36;
-                u->d_beacons++;
                 while (i + 2 <= len && i + 2 + f[i + 1] <= len)
                 {
                     if (f[i] == 5 && f[i + 1] >= 4)
@@ -1301,7 +1204,6 @@ static void rx_mgmt(struct AUnit *u, uint8 *f, uint32 len, int32 jssi)
                         uint32 off = f[i + 4] & 0xFE, byte = u->aid / 8;
                         if (byte >= off && byte - off < (uint32)f[i + 1] - 3 && (f[i + 5 + byte - off] & (1 << (u->aid & 7))))
                         {
-                            u->d_tim++;
                             /* the AP thinks we doze: say we are awake (null data, PM = 0) */
                             if (u->now - u->last_null >= 1000) { u->last_null = u->now; send_null(u); }
                         }
@@ -1343,10 +1245,7 @@ static void rx_mgmt(struct AUnit *u, uint8 *f, uint32 len, int32 jssi)
             {
                 u->jstate = J_RUN;
                 rc_init(u);
-                {
-                    char ebuf[8];   /* AIRPORT_ACKMAP=0: leave the microcode's maps (test) */
-                    if (!(get_env("AIRPORT_ACKMAP", ebuf, sizeof(ebuf)) && ebuf[0] == '0')) set_basic_maps(u);
-                }
+                set_basic_maps(u);
                 u->last_alive = u->now;
                 u->last_beacon = u->now;
                 u->last_seq = 0xFFFF;
@@ -1403,7 +1302,7 @@ static void rx_data(struct AUnit *u, uint8 *f, uint32 len)
     if (f[0] & 0x40) return;                          /* no data (null) */
     if (f[0] & 0x80) hl += 2;                         /* QoS */
     seq = f[22] | (f[23] << 8);
-    if (!is_group(f + 4)) { u->d_rx++; if (len > 1000) u->d_rxbig++; }
+    if (!is_group(f + 4)) u->d_rx++;
     if (!is_group(f + 4))                             /* group frames are never retried */
     {
         if ((f[1] & 0x08) && seq == u->last_seq) { u->d_dup++; return; }  /* retry of a frame we have */
@@ -1414,15 +1313,12 @@ static void rx_data(struct AUnit *u, uint8 *f, uint32 len)
     {
         struct wkey *k = is_group(f + 4) ? &u->gtk[(f[hl + 3] >> 6) & 3] : &u->ptk;
         uint64 pn;
-        uint32 t0;
         if (!k->set || (k->type != S2ENC_CCMP && k->type != S2ENC_TKIP)) { u->stats.BadData++; return; }
-        t0 = tb();
         if (k->type == S2ENC_TKIP)
         {
             int st;
             /* one replay counter: we never negotiate QoS */
             len = tkip_decrypt(&k->tkip, f, len, (f[0] & 0x80) ? 0 : k->rx_pn, &pn, &st);
-            u->pf_dec += tb() - t0; u->pf_decn++;
             if (st == TKIP_REPLAY) { u->d_dup++; return; }
             if (st == TKIP_BAD_MIC) { tkip_mic_failure(u, is_group(f + 4)); return; }
             if (!len) { u->stats.BadData++; return; }
@@ -1431,7 +1327,6 @@ static void rx_data(struct AUnit *u, uint8 *f, uint32 len)
         else
         {
             len = ccmp_decrypt(&k->aes, f, len, &pn);
-            u->pf_dec += tb() - t0; u->pf_decn++;
             if (!len) { u->stats.BadData++; LOG("CCMP MIC failure\n"); return; }
             /* replay protection: the PN must increase (one counter: we never negotiate QoS) */
             if (!(f[0] & 0x80) && pn <= k->rx_pn) { u->d_dup++; return; }
@@ -1454,203 +1349,23 @@ static void rx_data(struct AUnit *u, uint8 *f, uint32 len)
     e[12] = type >> 8; e[13] = type & 0xFF;
     memcpy(e + 14, p, plen);
     if (type == 0x888E) LOG("EAPOL in, %ld bytes%s\n", plen, prot ? (STRPTR)" (protected)" : (STRPTR)"");
-    { uint32 t0 = tb(); deliver(u, e, ETH_HLEN + plen); u->pf_del += tb() - t0; u->pf_deln++; }
-}
-
-/* test knobs, re-read every 10 s: AIRPORT_RATE=<rate>[,<fallback>],
- * AIRPORT_TXPWR=<bb>,<rf>,<txctl1>, AIRPORT_LO=<i>,<q> */
-static void runtime_knobs(struct AUnit *u)
-{
-    char buf[64];
-    int32 v[3];
-    struct bcm *b = &u->hw;
-    if (!get_env("AIRPORT_RATE", buf, sizeof(buf)))
-    {
-        if (u->rc_fixed) { u->rc_fixed = FALSE; LOG("knob: rate control on\n"); }
-    }
-    else
-    {
-        int n = parse_list(buf, v, 2);
-        uint32 r = n >= 1 && v[0] > 0 ? (uint32)v[0] : 22, fb = n >= 2 && v[1] > 0 ? (uint32)v[1] : 4;
-        if (fb > r) fb = r;
-        if (r != u->data_rate || fb != u->data_fbrate || !u->rc_fixed)
-        { u->data_rate = r; u->data_fbrate = fb; u->rc_fixed = TRUE; LOG("knob: data rate %ld fallback %ld (rate control off)\n", r, fb); }
-    }
-    if (get_env("AIRPORT_TXPWR", buf, sizeof(buf)) && parse_list(buf, v, 3) == 3 &&
-        (v[0] != b->bbatt || v[1] != b->rfatt || v[2] != b->txctl1))
-    {
-        bcm_set_txpower(b, (uint16)(v[0] & 0xF), (uint16)(v[1] & 0xF), (uint16)(v[2] & 7));
-        LOG("knob: txpower bb %ld rf %ld txctl1 %ld\n", (int32)b->bbatt, (int32)b->rfatt, (int32)b->txctl1);
-    }
-    {
-        uint32 kb = get_env("AIRPORT_KEEPBAD", buf, sizeof(buf)) && buf[0] == '1';
-        if (kb != u->d_keepbad)
-        {
-            uint32 m = bcm_rd32(b, D11_MACCTL);
-            bcm_wr32(b, D11_MACCTL, kb ? (m | MACCTL_KEEP_BAD) : (m & ~MACCTL_KEEP_BAD));
-            u->d_keepbad = kb;
-            LOG("knob: keep bad frames %ld\n", kb);
-        }
-    }
-    {
-        uint32 pr = get_env("AIRPORT_PROMISC", buf, sizeof(buf)) && buf[0] == '1';
-        if (pr != u->d_promisc)
-        {
-            uint32 m = bcm_rd32(b, D11_MACCTL);
-            bcm_wr32(b, D11_MACCTL, pr ? (m | MACCTL_PROMISC) : (m & ~MACCTL_PROMISC));
-            u->d_promisc = pr;
-            LOG("knob: promiscuous %ld\n", pr);
-        }
-    }
-    if (get_env("AIRPORT_ANT", buf, sizeof(buf)) && buf[0] >= '0' && buf[0] <= '3')
-    {
-        uint32 ant = (uint32)(buf[0] - '0');
-        if (ant != b->tx_ant)
-        {
-            b->tx_ant = (uint8)ant;
-            bcm_set_antenna_div(b, (uint16)ant);
-            bcm_set_tx_antenna(b, (uint16)ant);
-            LOG("knob: antenna %ld (tx + rx diversity), ackctl %04lx\n", ant, (uint32)shm_rd16(b, SHM_ACKCTS_PHYCTL));
-        }
-    }
-    if (get_env("AIRPORT_TXTEST", buf, sizeof(buf)))
-    {
-        int32 t[2] = { 0, 0 };
-        if (parse_list(buf, t, 2) == 2 && t[0] > 0 && (uint32)t[1] != u->tt_stamp && u->jstate == J_RUN && u->ptk.set)
-        {
-            u->tt_stamp = (uint32)t[1];
-            u->tt_left = u->tt_total = (uint32)t[0];
-            u->tt_tries = 0;
-            u->d_txbig_ok = u->d_txbig_noack = 0;
-            u->tt_active = TRUE;
-            LOG("txtest: %ld frames of 1400 bytes at rate %ld (fallback %ld)\n", u->tt_total, u->data_rate, u->data_fbrate);
-        }
-    }
-    u->beac_force = get_env("AIRPORT_BEACPROMISC", buf, sizeof(buf)) && buf[0] == '1';
-    { BOOL t = get_env("AIRPORT_TRACE", buf, sizeof(buf)) && buf[0] == '1';
-      if (t && !u->d_trace) u->d_tracen = 0;       /* re-enabling restarts the 2000 line budget */
-      u->d_trace = t; }
-    if (get_env("AIRPORT_AWAKE", buf, sizeof(buf)))
-    {
-        int32 aw = buf[0] == '1';
-        if (aw != u->d_awake)
-        {
-            uint32 m = bcm_rd32(b, D11_MACCTL);
-            bcm_wr32(b, D11_MACCTL, aw ? (m | MACCTL_AWAKE) : (m & ~MACCTL_AWAKE));
-            u->d_awake = aw;
-            LOG("knob: awake %ld\n", aw);
-        }
-    }
-    {
-        BOOL set = get_env("AIRPORT_ACI", buf, sizeof(buf)), aci = set && buf[0] == '1';
-        if (set && aci != b->aci)
-        {
-            bcm_mac_suspend(b);
-            bcm_gphy_aci(b, aci);
-            bcm_mac_enable(b);
-            LOG("knob: ACI mitigation %ld (phy 0x33 %04lx, 0x48a %04lx)\n", (uint32)b->aci, (uint32)phy_rd(b, 0x33), (uint32)phy_rd(b, 0x48A));
-        }
-    }
-    if (get_env("AIRPORT_LO", buf, sizeof(buf)) && parse_list(buf, v, 2) == 2)
-    {
-        uint16 lo = (uint16)(((v[0] & 0xFF) << 8) | (v[1] & 0xFF));
-        if (lo != b->lo_ctl) { b->lo_ctl = lo; phy_wr(b, 0x810, lo); LOG("knob: LO i %ld q %ld (%04lx)\n", v[0], v[1], (uint32)lo); }
-    }
-}
-
-/* IEEE 802.3 CRC-32 (the 802.11 FCS), bitwise: only used on diagnostics paths */
-static uint32 fcs32(const uint8 *p, uint32 n)
-{
-    uint32 c = 0xFFFFFFFF, k;
-    while (n--) { c ^= *p++; for (k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320 & -(c & 1)); }
-    return ~c;
+    deliver(u, e, ETH_HLEN + plen);
 }
 
 static void rx_process(struct AUnit *u)
 {
     uint32 n = 0;
     int32 len;
-    uint32 t0 = tb(), t1;
-    while (n < 64 && ((t0 = tb()), (len = (u->hw.rx_dma ? bcm_dma_rx : bcm_pio_rx)(&u->hw, u->rxhdr, u->rxbuf, sizeof(u->rxbuf))) != -1))
+    while (n < 64 && (len = (u->hw.rx_dma ? bcm_dma_rx : bcm_pio_rx)(&u->hw, u->rxhdr, u->rxbuf, sizeof(u->rxbuf))) != -1)
     {
         uint8 *f;
         uint32 flen;
-        t1 = tb(); u->pf_pio += t1 - t0; u->pf_pion++;
-        if (len > 1000) { u->pf_piob += t1 - t0; u->pf_piobn++; }
         n++;
-        u->d_rxfrm++;
-        if (len < 0) { u->stats.BadData++; u->d_rxbadhdr++; continue; }
+        if (len < 0) { u->stats.BadData++; continue; }
         if (len < 6 + 10 + 4) continue;
+        if (u->rxhdr[6] & 1) continue;                /* FCS error: never act on a corrupt frame */
         f = u->rxbuf + 6;                             /* skip PLCP */
         flen = (uint32)len - 6 - 4;                   /* and FCS */
-        if (flen > u->d_maxlen) u->d_maxlen = flen;
-        {
-            /* rate histogram of every stored frame; FCS-bad ones are only there with AIRPORT_KEEPBAD */
-            static const uint8 ofdm_idx[16] = { 12,12,12,12,12,12,12,12, 10,8,6,4, 11,9,7,5 };
-            uint16 ps0 = u->rxhdr[2], p0 = u->rxbuf[0];
-            BOOL fcsbad = (u->rxhdr[6] & 1) != 0;
-            if (u->d_keepbad && !fcsbad)              /* firmware 666 does not flag FCS errors: check */
-            {
-                const uint8 *fc = f + flen;
-                fcsbad = fcs32(f, flen) != (uint32)(fc[0] | (fc[1] << 8) | (fc[2] << 16) | ((uint32)fc[3] << 24));
-            }
-            uint32 ri = (ps0 & 1) ? ofdm_idx[p0 & 0xF] :
-                        (p0 == 10) ? 0 : (p0 == 20) ? 1 : (p0 == 55) ? 2 : (p0 == 110) ? 3 : 12;
-            if (fcsbad) u->d_bad_rate[ri]++; else u->d_good_rate[ri]++;
-            if (ps0 & 0x80) u->d_short_pre++;
-            if (u->d_trace && flen >= 16 && u->jstate >= J_AUTH && f[0] != 0x80 && u->d_tracen < 2000 &&
-                (!memcmp(f + 4, u->cur_addr, 6) || !memcmp(f + 10, u->cur.bssid, 6) || (fcsbad && flen > 1400)))
-            {
-                u->d_tracen++;
-                LOG("T %5ld fc %02lx%02lx a1 %02lx:%02lx:%02lx a2 %02lx:%02lx:%02lx len %4ld plcp %02lx seq %4ld ps0 %04lx h3 %04lx h4 %04lx h5 %04lx%s\n", u->now % 100000,
-                    (uint32)f[0], (uint32)f[1], (uint32)f[7], (uint32)f[8], (uint32)f[9], (uint32)f[13], (uint32)f[14], (uint32)f[15],
-                    flen, (uint32)p0, flen >= 24 ? (uint32)((f[22] | (f[23] << 8)) >> 4) : 0, (uint32)ps0, (uint32)u->rxhdr[3], (uint32)u->rxhdr[4], (uint32)u->rxhdr[5], fcsbad ? " BAD" : "");
-            }
-            if (fcsbad)
-            {
-                if (flen >= 24 && flen <= sizeof(u->eb_buf) && u->jstate == J_RUN &&
-                    !memcmp(f + 4, u->cur_addr, 6) && !memcmp(f + 10, u->cur.bssid, 6))
-                {
-                    if (u->eb_valid) u->eb_unmatched++;
-                    memcpy(u->eb_buf, f, flen);
-                    u->eb_len = flen; u->eb_seq = f[22] | (f[23] << 8);
-                    u->eb_plcp = p0; u->eb_h3 = u->rxhdr[3]; u->eb_valid = TRUE;
-                }
-                continue;                             /* never act on a corrupt frame */
-            }
-            if (u->eb_valid && flen == u->eb_len && (f[22] | (f[23] << 8)) == u->eb_seq &&
-                !memcmp(f + 4, u->cur_addr, 6))
-            {
-                /* the good retry of the corrupt copy: where are the bit errors? */
-                uint32 i, first = 0xFFFF, last = 0, nb = 0, bits = 0;
-                for (i = 0; i < flen; i++)
-                {
-                    uint8 d = f[i] ^ u->eb_buf[i];
-                    if (i == 1) d &= ~0x08;           /* the retry flag */
-                    if (!d) continue;
-                    if (first == 0xFFFF) first = i;
-                    last = i; nb++;
-                    while (d) { bits += d & 1; d >>= 1; }
-                    u->eb_bins[i * 16 / flen]++;
-                }
-                u->eb_bits += bits; u->eb_pairs++;
-                if (u->d_trace && u->d_tracen < 2000)
-                {
-                    u->d_tracen++;
-                    LOG("E len %4ld plcp %02lx/%02lx jssi %ld/%ld: %ld bytes %ld bits differ, first %ld last %ld\n", flen,
-                        (uint32)u->eb_plcp, (uint32)p0, (uint32)(u->eb_h3 & 0xFF), (uint32)(u->rxhdr[3] & 0xFF), nb, bits,
-                        first == 0xFFFF ? -1 : (int32)first, last);
-                }
-                u->eb_valid = FALSE;
-            }
-        }
-        if (flen >= 24 && !memcmp(f + 4, u->cur_addr, 6) && ((f[0] >> 2) & 3) == 2)
-        {
-            /* PLCP byte 0: OFDM rate code (low 4 bits) or CCK signal (10, 20, 55, 110) */
-            uint8 p0 = u->rxbuf[0];
-            uint32 ri = (p0 == 10) ? 0 : (p0 == 20) ? 1 : (p0 == 55) ? 2 : (p0 == 110) ? 3 : 4 + (p0 & 0xF) % 12;
-            if (flen > 1000) { u->d_us_big++; u->d_us_rate[ri]++; } else u->d_us_small++;
-        }
         switch ((f[0] >> 2) & 3)
         {
         case 0: rx_mgmt(u, f, flen, u->rxhdr[3] & 0xFF); break;
@@ -2106,52 +1821,26 @@ static uint32 dma_block_end(APTR m)
 static void dma_rx_alloc(struct AUnit *u)
 {
     struct bcm *b = &u->hw;
-    APTR rej[DMA_TRIES], fill[32];
-    uint32 nrej = 0, nfill = 0, i, end = 0;
+    APTR rej[DMA_TRIES];
+    uint32 nrej = 0, i, end = 0;
     BOOL high = FALSE;
-    char buf[8];
     uint8 *p;
 
     if (!IMMU && !(IMMU = (struct MMUIFace *)IExec->GetInterface((struct Library *)IExec->Data.LibBase, "mmu", 1, NULL))) return;
 
-    if (get_env("AIRPORT_DMAHIGH", buf, sizeof(buf)) && buf[0] == '1')
+    for (i = 0; i < DMA_TRIES; i++)
     {
-        /* test: small blocks always come from low memory, big ones from higher up.
-         * Take 64 MB pieces until one starts above 1 GB and put the ring and the
-         * buffers in it (each 4K page is looked up on its own, so it need not be
-         * contiguous); the pieces below are given back. */
-        APTR big = NULL;
-        while (nfill < 32)
-        {
-            APTR m = IExec->AllocVecTags((64 << 20) + 4096, AVT_Type, MEMF_SHARED, AVT_Lock, TRUE, AVT_ClearWithValue, 0, TAG_DONE);
-            if (!m) break;
-            if (virt_to_phys(m) >= 0x40000000) { big = m; break; }
-            fill[nfill++] = m;
-        }
-        LOG("RX DMA test: %ld x 64 MB below 1 GB, piece above %s\n", nfill, big ? "found" : "not found");
-        if (big)
-        {
-            u->dma_mem = big;
-            end = virt_to_phys((uint8 *)big + DMA_SIZE + 4095);
-        }
-    }
-    else
-    {
-        for (i = 0; i < DMA_TRIES; i++)
-        {
-            if (!(u->dma_mem = dma_block())) break;
-            end = dma_block_end(u->dma_mem);
-            if (end && end < 0x40000000) break;              /* below 1 GB */
-            if (i == DMA_TRIES - 1 || !end) break;           /* keep the last one (or give up on unmapped) */
-            rej[nrej++] = u->dma_mem; u->dma_mem = NULL;
-        }
+        if (!(u->dma_mem = dma_block())) break;
+        end = dma_block_end(u->dma_mem);
+        if (end && end < 0x40000000) break;              /* below 1 GB */
+        if (i == DMA_TRIES - 1 || !end) break;           /* keep the last one (or give up on unmapped) */
+        rej[nrej++] = u->dma_mem; u->dma_mem = NULL;
     }
     while (nrej) IExec->FreeVec(rej[--nrej]);
-    while (nfill) IExec->FreeVec(fill[--nfill]);
     if (!u->dma_mem) return;
     if (!end) { LOG("RX DMA: memory not mapped, using PIO\n"); goto fail; }
 
-    p = (uint8 *)(((uint32)u->dma_mem + 4095) & ~4095UL);   /* already aligned except in the test */
+    p = (uint8 *)u->dma_mem;                               /* 4K aligned */
     b->rxd = (uint32 *)p;
     b->rxd_phys = virt_to_phys(p);
     if (b->rxd_phys & 4095) goto fail;
@@ -2209,17 +1898,10 @@ static BOOL hw_start(struct AUnit *u)
     u->data_rate = 22; u->data_fbrate = 4;
     if (get_env("AIRPORT_RATE", buf, sizeof(buf)) && parse_num(buf)) { u->data_rate = parse_num(buf); u->rc_fixed = TRUE; }
     if (u->data_rate < u->data_fbrate) u->data_fbrate = u->data_rate;
-    u->d_awake = 1;
     u->beac_on = 1;
-    u->bssid_idx = get_env("AIRPORT_BSSIDX", buf, sizeof(buf)) ? parse_num(buf) : 3;
     u->gmode = !(get_env("AIRPORT_GMODE", buf, sizeof(buf)) && buf[0] == '0');
-    u->iefmt = get_env("AIRPORT_IEFMT", buf, sizeof(buf)) ? (uint8)parse_num(buf) : 0;
 
     b->channel = 6;
-    b->lo_skip = get_env("AIRPORT_NOLO", buf, sizeof(buf)) && buf[0] == '1';
-    /* spec TR bits / 0x811-0x812 around the gain dummy TX: measured worse here (76-78% vs
-     * 84-85% first-try reception), so only with AIRPORT_GAINFIX=1 */
-    b->gainfix = get_env("AIRPORT_GAINFIX", buf, sizeof(buf)) && buf[0] == '1';
     if (!(get_env("AIRPORT_PIO", buf, sizeof(buf)) && buf[0] == '1')) dma_rx_alloc(u);
     if (!bcm_chip_up(b, &u->fw, 0)) return FALSE;
     bcm_free_fwset(&u->fw);
@@ -2261,14 +1943,6 @@ static BOOL hw_start(struct AUnit *u)
     }
     u->tick_ms = TICK_MS;
 
-    if (get_env("AIRPORT_SSID", buf, sizeof(buf)))
-    {
-        uint32 l = slen(buf);
-        if (l > 32) l = 32;
-        memcpy(u->want_ssid, buf, l); u->want_ssid[l] = 0; u->want_ssid_len = l;
-        u->want = TRUE;
-        LOG("AIRPORT_SSID: will join \"%s\" when online\n", u->want_ssid);
-    }
     LOG("ready\n");
     return TRUE;
 }
@@ -2316,10 +1990,7 @@ static void main_loop(struct AUnit *u)
     {
         ULONG got;
         struct IOSana2Req *r;
-        uint32 tw, tp;
-        if (u->pf_t0) u->pf_busy += tb() - u->pf_t0;
         got = IExec->Wait(portsig | irqsig | tsig | SIGBREAKF_CTRL_C);
-        u->pf_t0 = tw = tb(); u->pf_wakes++;
 
         if ((got & SIGBREAKF_CTRL_C) && u->stop) break;
         IExec->ObtainSemaphore(&u->lock);
@@ -2347,14 +2018,10 @@ static void main_loop(struct AUnit *u)
             }
         }
 
-        tp = tb(); rx_process(u); u->pf_rxp += tb() - tp;
-        tp = tb(); tx_status_drain(u); u->pf_drain += tb() - tp;
-
-        tp = tb();
+        rx_process(u);
+        tx_status_drain(u);
         while ((r = (struct IOSana2Req *)IExec->GetMsg(u->port)))
             dispatch(u, r);
-        u->pf_disp += tb() - tp;
-        (void)tw;
 
         if ((got & tsig) && IExec->CheckIO((struct IORequest *)u->treq))
         {
@@ -2366,34 +2033,12 @@ static void main_loop(struct AUnit *u)
                 else scan_channel(u);
             }
             join_tick(u);
-            while (u->tt_left && u->jstate == J_RUN)
-            {
-                static uint8 junk[1400];
-                BOOL bad;
-                if (!tx_data(u, u->cur.bssid, 0x88B5, junk, sizeof(junk), NULL, &bad)) break;
-                u->tt_left--;
-            }
             if (u->now - last_report >= 10000)
             {
                 last_report = u->now;
-                runtime_knobs(u);
-                LOG("[%ld s] irqs %ld, state %ld, tx ok %ld noack %ld, rx %ld, bad %ld\n", u->now / 1000,
-                    u->irq_count, (int32)u->jstate, u->tx_ok, u->tx_noack, u->stats.PacketsReceived, u->stats.BadData);
-                LOG("  rx frames %ld badhdr %ld, data to us %ld (big %ld, dup %ld); tx data %ld (big %ld: ack %ld noack %ld, last status %04lx)\n",
-                    u->d_rxfrm, u->d_rxbadhdr, u->d_rx, u->d_rxbig, u->d_dup, u->d_tx, u->d_txbig, u->d_txbig_ok, u->d_txbig_noack, u->d_lastst);
-                LOG("  mac: tx %ld ack %ld, rx badfcs %ld badplcp %ld goodplcp %ld data-for-us %ld acks %ld, resp timeouts %ld, ackctl %04lx, rxfifo0 overflows %ld\n",
-                    (uint32)shm_rd16(&u->hw, 0xE0), (uint32)shm_rd16(&u->hw, 0xE6), (uint32)shm_rd16(&u->hw, 0x10A),
-                    (uint32)shm_rd16(&u->hw, 0x10C), (uint32)shm_rd16(&u->hw, 0x110), (uint32)shm_rd16(&u->hw, 0x112),
-                    (uint32)shm_rd16(&u->hw, 0x11C), (uint32)shm_rd16(&u->hw, 0x134), (uint32)shm_rd16(&u->hw, SHM_ACKCTS_PHYCTL), (uint32)shm_rd16(&u->hw, 0x13A));
-                LOG("  raw intr %08lx (mask %08lx) q0 %08lx (mask %08lx) piorx %04lx ucode %ld toolong %ld tooshort %ld badhdr %ld pmq ovf %ld seen %08lx/%08lx\n",
-                    bcm_rd32(&u->hw, D11_INTR), bcm_rd32(&u->hw, D11_INTRMASK), bcm_rd32(&u->hw, 0x20), bcm_rd32(&u->hw, 0x24),
-                    (uint32)bcm_rd16(&u->hw, D11_PIO_RX0_CTL), (uint32)shm_rd16(&u->hw, 0x40), (uint32)shm_rd16(&u->hw, 0x104),
-                    (uint32)shm_rd16(&u->hw, 0x106), (uint32)shm_rd16(&u->hw, 0x108), (uint32)shm_rd16(&u->hw, 0x142), u->d_seen_r, u->d_seen_d);
-                LOG("  beacons %ld, with our AID %ld in the TIM %ld, nulls sent %ld, macctl %08lx\n", u->d_beacons, u->aid, u->d_tim,
-                    u->d_nulls, bcm_rd32(&u->hw, D11_MACCTL));
-                LOG("  raw to us: small %ld big %ld, max len %ld; big by PLCP: cck1 %ld cck2 %ld cck5 %ld cck11 %ld 54M %ld 48M %ld 36M %ld 24M %ld 18M %ld 12M %ld 9M %ld 6M %ld\n",
-                    u->d_us_small, u->d_us_big, u->d_maxlen, u->d_us_rate[0], u->d_us_rate[1], u->d_us_rate[2], u->d_us_rate[3],
-                    u->d_us_rate[4], u->d_us_rate[12], u->d_us_rate[5], u->d_us_rate[13], u->d_us_rate[6], u->d_us_rate[14], u->d_us_rate[7], u->d_us_rate[15]);
+                LOG("[%ld s] state %ld, irqs %ld, tx ok %ld noack %ld, rx %ld (data to us %ld, dup %ld), bad %ld\n",
+                    u->now / 1000, (int32)u->jstate, u->irq_count, u->tx_ok, u->tx_noack,
+                    u->stats.PacketsReceived, u->d_rx, u->d_dup, u->stats.BadData);
                 if (u->jstate == J_RUN && !u->rc_fixed)
                 {
                     uint32 i;
@@ -2401,40 +2046,6 @@ static void main_loop(struct AUnit *u)
                     for (i = 0; i < u->rc_n; i++)
                         if (u->rc_tatt[i]) LOG(" %ld:%ld%%/%ld", (uint32)u->rc_rate[i], (uint32)u->rc_prob[i] * 100 / 1024, u->rc_tatt[i]);
                     LOG("\n");
-                }
-                if (u->eb_pairs || u->eb_unmatched)
-                {
-                    uint32 i;
-                    LOG("  corrupt/good pairs %ld (unmatched %ld), %ld bits; errored bytes by 16th of frame:", u->eb_pairs,
-                        u->eb_unmatched, u->eb_bits);
-                    for (i = 0; i < 16; i++) LOG(" %ld", u->eb_bins[i]);
-                    LOG("\n");
-                }
-                LOG("  stored by rate (good/badfcs): 1M %ld/%ld 2M %ld/%ld 5.5M %ld/%ld 11M %ld/%ld 6M %ld/%ld 9M %ld/%ld 12M %ld/%ld 18M %ld/%ld 24M %ld/%ld 36M %ld/%ld 48M %ld/%ld 54M %ld/%ld ? %ld/%ld, short preamble %ld\n",
-                    u->d_good_rate[0], u->d_bad_rate[0], u->d_good_rate[1], u->d_bad_rate[1], u->d_good_rate[2], u->d_bad_rate[2],
-                    u->d_good_rate[3], u->d_bad_rate[3], u->d_good_rate[4], u->d_bad_rate[4], u->d_good_rate[5], u->d_bad_rate[5],
-                    u->d_good_rate[6], u->d_bad_rate[6], u->d_good_rate[7], u->d_bad_rate[7], u->d_good_rate[8], u->d_bad_rate[8],
-                    u->d_good_rate[9], u->d_bad_rate[9], u->d_good_rate[10], u->d_bad_rate[10], u->d_good_rate[11], u->d_bad_rate[11],
-                    u->d_good_rate[12], u->d_bad_rate[12], u->d_short_pre);
-                {
-                    /* time base ~41.5 MHz on the mini: ticks * 10 / 415 = us */
-                    static uint32 rep_tb;
-                    uint32 nowtb = tb(), el = nowtb - rep_tb;
-#define US(x)  ((uint32)(((uint64)(x) * 10) / 415))
-#define AVG(x, n) ((n) ? US((x) / (n)) : 0)
-                    if (rep_tb)
-                        LOG("  prof: busy %ld.%ld%% wakes %ld; rx proc %ld ms, txstat %ld ms, cmds %ld ms; rx pio %ld fr %ld us/fr (big %ld fr %ld us/fr); ccmp dec %ld us/fr x%ld; deliver %ld us x%ld; ccmp enc %ld us/fr x%ld; tx pio %ld us/fr x%ld; dma err %ld span %ld\n",
-                            (uint32)((uint64)u->pf_busy * 100 / el), (uint32)((uint64)u->pf_busy * 1000 / el % 10), u->pf_wakes,
-                            US(u->pf_rxp) / 1000, US(u->pf_drain) / 1000, US(u->pf_disp) / 1000,
-                            u->pf_pion, AVG(u->pf_pio, u->pf_pion), u->pf_piobn, AVG(u->pf_piob, u->pf_piobn),
-                            AVG(u->pf_dec, u->pf_decn), u->pf_decn, AVG(u->pf_del, u->pf_deln), u->pf_deln,
-                            AVG(u->pf_enc, u->pf_encn), u->pf_encn, AVG(u->pf_txp, u->pf_txpn), u->pf_txpn, u->hw.rx_dmaerr, u->hw.rx_span);
-#undef AVG
-#undef US
-                    rep_tb = nowtb;
-                    u->pf_pio = u->pf_pion = u->pf_piob = u->pf_piobn = u->pf_dec = u->pf_decn = u->pf_del = u->pf_deln = 0;
-                    u->pf_enc = u->pf_encn = u->pf_txp = u->pf_txpn = u->pf_busy = u->pf_wakes = 0;
-                    u->pf_rxp = u->pf_drain = u->pf_disp = 0;
                 }
                 /* no interrupts: poll faster */
                 if (u->irq_count == last_irqs && u->tick_ms != 2) { LOG("no interrupts: polling every 2 ms\n"); u->tick_ms = 2; }

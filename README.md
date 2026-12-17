@@ -20,12 +20,20 @@ What it does:
   MIC failures within 60 seconds make the driver leave the network for
   60 seconds, as the standard requires; it cannot send the failure
   report to the AP, which only the supplicant can sign
+- WEP (40- and 104-bit keys, the four default keys, open-system or
+  shared-key authentication); untested against a real WEP network so far
+- reassembly of fragmented frames, for every cipher (for TKIP the MIC is
+  checked over the reassembled frame, as the standard requires);
+  untested so far, because the test AP does not fragment
 - transmit rate control (picks the fastest reliable rate, up to 54 Mbit/s)
 - DMA receive; PIO transmit
 - adjacent channel interference mitigation, on by default
+- radio off when idle: five seconds after the interface goes offline,
+  or while it has no network to join, the driver switches the radio off;
+  a scan or join switches it back on
 
-What it does not do (yet): WEP, fragmented TKIP frames, ad-hoc or access point mode,
-power saving, the BCM4318 and later AirPort Extreme cards.
+What it does not do (yet): sending fragmented frames, ad-hoc or access point mode,
+802.11 power-save mode, the BCM4318 and later AirPort Extreme cards.
 
 ## Firmware
 

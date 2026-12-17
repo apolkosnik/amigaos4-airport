@@ -181,7 +181,9 @@ struct bcm {
     int8 lo_i, lo_q;                    /* measured LO control pair */
     uint16 lo_f0, lo_f1;                /* feedthrough at 0,0 and at the result */
     uint16 lo_pga, lo_lna, lo_trsw;     /* last gain values used for measuring */
-    BOOL aci;                           /* adjacent channel interference mitigation on */
+    BOOL aci;
+    BOOL radio_parked;                  /* radio off while idle (bcm_radio_park) */
+    uint16 park811, park812;            /* PHY 0x811/0x812 before parking */                           /* adjacent channel interference mitigation on */
     uint16 aci_save[24];
     int16 nrssi[2];
     int32 nrssislope;
@@ -297,6 +299,7 @@ BOOL bcm_txstatus(struct bcm *b, struct bcm_txstat *st);
 void bcm_set_channel(struct bcm *b, uint8 ch, BOOL synthpu);
 void bcm_radio_on(struct bcm *b);
 void bcm_radio_off(struct bcm *b);
+void bcm_radio_park(struct bcm *b, BOOL off);
 void bcm_set_txpower(struct bcm *b, uint16 bb, uint16 rf, uint16 txctl1);
 void bcm_gphy_init(struct bcm *b);
 void bcm_set_antenna_div(struct bcm *b, uint16 div);

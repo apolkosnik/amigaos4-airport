@@ -221,8 +221,9 @@ uint32 ccmp_decrypt(const struct aes128 *k, uint8 *f, uint32 flen, uint64 *pn64)
 /*
  * TKIP as IEEE 802.11 specifies it: the two-phase per-packet key mixing,
  * RC4 with the CRC-32 ICV, the 48-bit TSC carried in the extended IV, and
- * the Michael MIC over DA, SA, priority and the MSDU. Frames are not
- * fragmented, so every MPDU is a whole MSDU and carries its MIC.
+ * the Michael MIC over DA, SA, priority and the MSDU. Each fragment is
+ * encrypted with its own TSC; the MIC covers the whole MSDU, so the receiver
+ * checks it after reassembly (tkip_check_mic).
  */
 
 static uint16 tsbox[256];         /* (2s << 8) | 3s, s = the AES S-box */
@@ -300,14 +301,15 @@ static void tkip_phase2(uint8 *rc4key, const uint8 *tk, const uint16 *p1k, uint1
     }
 }
 
-static void rc4(const uint8 *key, uint8 *data, uint32 len)
+/* RC4 with a 16-byte key (TKIP) or any length (WEP: IV + key, 8 or 16 bytes) */
+static void rc4n(const uint8 *key, uint32 klen, uint8 *data, uint32 len)
 {
     uint8 s[256], t;
     uint32 i, j, k;
     for (i = 0; i < 256; i++) s[i] = (uint8)i;
     for (i = j = 0; i < 256; i++)
     {
-        j = (j + s[i] + key[i & 15]) & 0xFF;
+        j = (j + s[i] + key[i % klen]) & 0xFF;
         t = s[i]; s[i] = s[j]; s[j] = t;
     }
     for (i = j = k = 0; k < len; k++)
@@ -318,6 +320,8 @@ static void rc4(const uint8 *key, uint8 *data, uint32 len)
         data[k] ^= s[(s[i] + s[j]) & 0xFF];
     }
 }
+
+static void rc4(const uint8 *key, uint8 *data, uint32 len) { rc4n(key, 16, data, len); }
 
 static uint32 crc32(const uint8 *p, uint32 len)
 {
@@ -459,21 +463,20 @@ uint32 tkip_encrypt(struct tkip *k, uint8 keyid, uint64 tsc, uint8 *f, uint32 fl
     return hl + 8 + plen;
 }
 
-/* In-place decrypt of a protected frame (no FCS). Checks the ICV, then that
-   the TSC is above last_tsc, then the MIC. Returns the new length (IV, MIC
-   and ICV removed) with *status TKIP_OK, or 0 with *status saying why. */
+/* In-place decrypt of a protected frame or fragment (no FCS). Checks the
+   ICV, then that the TSC is above last_tsc. Returns the new length (IV and
+   ICV removed, the MIC still at the end of the MSDU) with *status TKIP_OK,
+   or 0 with *status saying why. The caller checks the MIC with
+   tkip_check_mic, on the whole MSDU once its fragments are together. */
 uint32 tkip_decrypt(struct tkip *k, uint8 *f, uint32 flen, uint64 last_tsc, uint64 *tsc, int *status)
 {
     uint32 hl = hdrlen(f), clen, i, iv32;
-    uint8 *body, h[16], rc4key[16], mic[8];
+    uint8 *body, rc4key[16];
     uint16 iv16;
-    struct michael s;
 
     if (!tkip_ready) tkip_init();
     *status = TKIP_BAD;
-    if (flen < hl + 8 + 12 || !(f[hl + 3] & 0x20)) return 0;
-    if (f[1] & 0x04) return 0;                  /* more fragments: not supported */
-    if (f[22] & 0x0F) return 0;                 /* a fragment */
+    if (flen < hl + 8 + 4 || !(f[hl + 3] & 0x20)) return 0;
     iv16 = MK16(f[hl], f[hl + 2]);
     iv32 = get_le32(f + hl + 4);
     *tsc = ((uint64)iv32 << 16) | iv16;
@@ -490,17 +493,67 @@ uint32 tkip_decrypt(struct tkip *k, uint8 *f, uint32 flen, uint64 last_tsc, uint
     }
     clen -= 4;
     if (*tsc <= last_tsc) { *status = TKIP_REPLAY; return 0; }
-
-    mic_hdr(f, h);
-    mic_start(&s, k->rxmic);
-    mic_add(&s, h, 16);
-    mic_add(&s, body, clen - 8);
-    mic_end(&s, mic);
-    for (i = 0; i < 8; i++)
-        if (mic[i] != body[clen - 8 + i]) { *status = TKIP_BAD_MIC; return 0; }
-    clen -= 8;
     for (i = 0; i < clen; i++) f[hl + i] = body[i];
     f[1] &= ~0x40;
     *status = TKIP_OK;
+    return hl + clen;
+}
+
+/* f: a decrypted frame (header of the first fragment, then the whole MSDU
+   with its MIC). Returns the length without the MIC, or 0 if the MIC is wrong. */
+uint32 tkip_check_mic(const struct tkip *k, const uint8 *f, uint32 flen)
+{
+    uint32 hl = hdrlen(f), i;
+    uint8 h[16], mic[8];
+    struct michael s;
+    if (flen < hl + 8) return 0;
+    mic_hdr(f, h);
+    mic_start(&s, k->rxmic);
+    mic_add(&s, h, 16);
+    mic_add(&s, f + hl, flen - hl - 8);
+    mic_end(&s, mic);
+    for (i = 0; i < 8; i++)
+        if (mic[i] != f[flen - 8 + i]) return 0;
+    return flen - 8;
+}
+
+/* ---- WEP ---- */
+
+/* f: header and plaintext body, with room for 8 more bytes. key: 5 or 13
+   bytes. Inserts the IV (iv, 24 bits) and key ID, appends the ICV, encrypts
+   and sets Protected. Returns the new length. */
+uint32 wep_encrypt(const uint8 *key, uint32 klen, uint8 keyid, uint32 iv, uint8 *f, uint32 flen)
+{
+    uint32 hl = hdrlen(f), plen = flen - hl, i;
+    uint8 seed[16], *body = f + hl + 4;
+    if (!tkip_ready) tkip_init();
+    for (i = plen; i-- > 0; ) body[i] = f[hl + i];        /* move up by 4 */
+    f[1] |= 0x40;
+    f[hl] = (uint8)(iv >> 16); f[hl + 1] = (uint8)(iv >> 8); f[hl + 2] = (uint8)iv;
+    f[hl + 3] = (uint8)(keyid << 6);
+    put_le32(body + plen, crc32(body, plen));
+    for (i = 0; i < 3; i++) seed[i] = f[hl + i];
+    for (i = 0; i < klen; i++) seed[3 + i] = key[i];
+    rc4n(seed, 3 + klen, body, plen + 4);
+    return hl + 4 + plen + 4;
+}
+
+/* In-place decrypt (no FCS). Returns the new length without IV and ICV,
+   or 0 if the ICV is wrong. */
+uint32 wep_decrypt(const uint8 *key, uint32 klen, uint8 *f, uint32 flen)
+{
+    uint32 hl = hdrlen(f), clen, i;
+    uint8 seed[16], *body;
+    if (!tkip_ready) tkip_init();
+    if (flen < hl + 4 + 4 || (f[hl + 3] & 0x20)) return 0;
+    body = f + hl + 4;
+    clen = flen - hl - 4;
+    for (i = 0; i < 3; i++) seed[i] = f[hl + i];
+    for (i = 0; i < klen; i++) seed[3 + i] = key[i];
+    rc4n(seed, 3 + klen, body, clen);
+    if (crc32(body, clen - 4) != get_le32(body + clen - 4)) return 0;
+    clen -= 4;
+    for (i = 0; i < clen; i++) f[hl + i] = body[i];
+    f[1] &= ~0x40;
     return hl + clen;
 }

@@ -21,5 +21,9 @@ enum { TKIP_OK, TKIP_BAD, TKIP_BAD_ICV, TKIP_REPLAY, TKIP_BAD_MIC };
 void tkip_setkey(struct tkip *k, const uint8 *key, BOOL authenticator_tx);
 uint32 tkip_encrypt(struct tkip *k, uint8 keyid, uint64 tsc, uint8 *f, uint32 flen);
 uint32 tkip_decrypt(struct tkip *k, uint8 *f, uint32 flen, uint64 last_tsc, uint64 *tsc, int *status);
+uint32 tkip_check_mic(const struct tkip *k, const uint8 *f, uint32 flen);
+/* WEP: key 5 or 13 bytes */
+uint32 wep_encrypt(const uint8 *key, uint32 klen, uint8 keyid, uint32 iv, uint8 *f, uint32 flen);
+uint32 wep_decrypt(const uint8 *key, uint32 klen, uint8 *f, uint32 flen);
 void michael_mic(const uint8 *key, const uint8 *data, uint32 len, uint8 *mic);
 #endif

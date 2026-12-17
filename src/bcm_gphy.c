@@ -60,6 +60,27 @@ void bcm_radio_off(struct bcm *b)
         phy_wr(b, 0x15, 0xAA00);
 }
 
+/* Radio off and back on while the chip stays up (MAC suspended by the
+ * caller). Off is the spec's "turning the radio off" for a G PHY on core
+ * revision 5 and later, which overrides bits in PHY 0x811 and 0x812; on puts
+ * back exactly what was there (bcm_radio_on would clear 0x811, losing the
+ * PHY init's settings) and sets the channel again, as turning the radio on
+ * does. */
+void bcm_radio_park(struct bcm *b, BOOL off)
+{
+    if (off == b->radio_parked || b->corerev < 5 || b->phy_type != PHYTYPE_G) return;
+    if (off) {
+        b->park811 = phy_rd(b, 0x811);
+        b->park812 = phy_rd(b, 0x812);
+        bcm_radio_off(b);
+    } else {
+        phy_wr(b, 0x811, b->park811);
+        phy_wr(b, 0x812, b->park812);
+        bcm_set_channel(b, b->channel, TRUE);
+    }
+    b->radio_parked = off;
+}
+
 /* ---- TX power (attenuation) ---------------------------------------------- */
 
 void bcm_set_txpower(struct bcm *b, uint16 bb, uint16 rf, uint16 txctl1)

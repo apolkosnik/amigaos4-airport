@@ -53,8 +53,8 @@
 
 #define DEVNAME   "airport.device"
 #define VERSION   0
-#define REVISION  49
-#define VSTRING   "airport.device 0.49 (17.12.2026)"
+#define REVISION  51
+#define VSTRING   "airport.device 0.51 (17.12.2026)"
 
 #define ETH_HLEN       14
 #define ETH_MTU        1500
@@ -66,6 +66,7 @@
 #define JOIN_TIMEOUT   300
 #define BEACON_LOSS_MS 10000
 #define BSSID_SLOT     3        /* MAC address match slot for our BSSID */
+#define RADIO_IDLE_MS  5000     /* radio off after this long with nothing to do */
 #define TX_SLOTS       64
 #define RC_MAX         12
 #define RC_NONE        0xFF
@@ -106,6 +107,12 @@ struct wkey
     struct aes128 aes;
     struct tkip tkip;
     uint64 rx_pn;
+};
+
+/* WEP default key: 5 bytes (WEP-40) or 13 (WEP-104); kept across joins */
+struct wepkey
+{
+    uint8 len, k[13];
 };
 
 enum { J_IDLE, J_SCAN, J_AUTH, J_ASSOC, J_RUN };
@@ -181,6 +188,19 @@ struct AUnit
     uint32 run_sec;
     BOOL run_tsf_known, run_sec_known;
     BOOL mic_failed, tkip_hold;
+    struct wepkey wep[4];
+    uint8 wep_tx;                       /* S2INFO_DefaultKeyNo */
+    uint32 wep_iv;
+    BOOL shared_auth;                   /* shared key authentication (the AP refused open) */
+
+    /* reassembly of a fragmented MSDU (one at a time, as the AP sends them) */
+    BOOL frag_on;
+    uint16 frag_sn;
+    uint8 frag_next;
+    BOOL frag_prot;
+    struct wkey *frag_key;              /* the TKIP/CCMP key, or NULL (WEP, open) */
+    uint64 frag_pn;
+    uint32 frag_len, frag_at;
 
     /* transmit accounting (PIO queue 1) */
     uint16 cookie;
@@ -196,9 +216,10 @@ struct AUnit
     uint32 tx_ok, tx_noack;
     uint8 gmode, bssid_set[6];
     uint32 beac_on, last_alive, last_null;
+    uint32 idle_since;                  /* ms; radio off when idle long enough */
     uint32 d_rx, d_dup;                 /* data frames to us, duplicates dropped (log) */
 
-    uint8 rxbuf[2400], txframe[2400], txbuf[2600], ethbuf[1600];
+    uint8 rxbuf[2400], txframe[2400], txbuf[2600], ethbuf[1600], fragbuf[2400];
     uint16 rxhdr[RXHDR_WORDS];
 };
 
@@ -679,11 +700,29 @@ static void send_probe(struct AUnit *u, const uint8 *ssid, uint32 sl)
     tx_frame(u, f, n, RATE_CCK_1M, RATE_CCK_1M, TK_MGMT);
 }
 
+/* WEP is in use when the network is a WEP one (privacy without WPA/RSN,
+   or WirelessManager said so) and the transmit key is set. */
+static BOOL wep_on(struct AUnit *u)
+{
+    return !u->ptk.set && !u->wpa_ie_len && u->wep[u->wep_tx].len &&
+           (u->want_enc == S2ENC_WEP || (u->cur.cap & 0x0010));
+}
+
+/* The next WEP IV: a counter, skipping the (B + 3, 0xFF, x) IVs that leak
+   key bytes (the weak-IV attack on RC4's key schedule). */
+static uint32 next_wep_iv(struct AUnit *u)
+{
+    uint32 iv;
+    do iv = u->wep_iv = (u->wep_iv + 1) & 0xFFFFFF;
+    while (((iv >> 8) & 0xFF) == 0xFF && (iv >> 16) >= 3 && (iv >> 16) < 3 + 13);
+    return iv;
+}
+
 static void send_auth(struct AUnit *u)
 {
     uint8 f[64];
     uint32 n = mgmt_hdr(u, f, 11, u->cur.bssid, u->cur.bssid);
-    f[n++] = 0; f[n++] = 0;     /* open system */
+    f[n++] = u->shared_auth ? 1 : 0; f[n++] = 0;     /* open system or shared key */
     f[n++] = 1; f[n++] = 0;     /* sequence 1 */
     f[n++] = 0; f[n++] = 0;     /* status */
     f[2] = 0x3A; f[3] = 0x01;   /* duration 314 us */
@@ -695,6 +734,7 @@ static void send_assoc(struct AUnit *u)
     uint8 f[256];
     uint32 n = mgmt_hdr(u, f, 0, u->cur.bssid, u->cur.bssid);
     uint16 cap = 0x0001 | (u->cur.cap & (u->gmode ? 0x0420 : 0x0020));   /* ESS, short preamble/slot if offered */
+    if (wep_on(u)) cap |= 0x0010;                          /* privacy */
     LOG("assoc: capabilities %04lx\n", (uint32)cap);
     f[2] = 0x3A; f[3] = 0x01;
     f[n++] = cap & 0xFF; f[n++] = cap >> 8;
@@ -753,6 +793,11 @@ static BOOL tx_data(struct AUnit *u, const uint8 *dst, uint16 type, const uint8 
     n += dlen;
     if (u->ptk.set && u->ptk.type == S2ENC_CCMP) n = ccmp_encrypt(&u->ptk.aes, 0, ++u->tx_pn, f, n);
     else if (u->ptk.set && u->ptk.type == S2ENC_TKIP) n = tkip_encrypt(&u->ptk.tkip, 0, ++u->tx_pn, f, n);
+    else if (wep_on(u))
+    {
+        struct wepkey *w = &u->wep[u->wep_tx];
+        n = wep_encrypt(w->k, w->len, u->wep_tx, next_wep_iv(u), f, n);
+    }
     rc_pick(u);
     if (!tx_frame(u, f, n, u->tx_ri == RC_NONE ? u->data_rate : u->rc_rate[u->tx_ri],
                   u->tx_fi == RC_NONE ? u->data_fbrate : u->rc_rate[u->tx_fi], TK_DATA)) return FALSE;
@@ -904,6 +949,32 @@ static void log_tags(const char *what, const struct TagItem *tags)
 /* ---------------------------------------------------------------------- */
 /* Scan                                                                   */
 
+/* The radio is off while there is nothing to do: offline, or online but
+ * neither joined, joining nor scanning, for RADIO_IDLE_MS. It comes back
+ * before any scan or join. */
+static void radio_wake(struct AUnit *u)
+{
+    struct bcm *b = &u->hw;
+    u->idle_since = u->now;
+    if (!b->radio_parked) return;
+    bcm_mac_suspend(b);
+    bcm_radio_park(b, FALSE);
+    bcm_mac_enable(b);
+    LOG("radio on\n");
+}
+
+static void radio_policy(struct AUnit *u)
+{
+    struct bcm *b = &u->hw;
+    BOOL idle = !u->scanning && (!u->online || (!u->want && u->jstate == J_IDLE));
+    if (!idle) { radio_wake(u); return; }
+    if (b->radio_parked || u->now - u->idle_since < RADIO_IDLE_MS) return;
+    bcm_mac_suspend(b);
+    bcm_radio_park(b, TRUE);
+    bcm_mac_enable(b);
+    LOG("radio off (%s)\n", u->online ? (STRPTR)"no network to join" : (STRPTR)"offline");
+}
+
 static void scan_channel(struct AUnit *u)
 {
     uint8 ch = (uint8)(u->scan_idx + 1);
@@ -916,6 +987,7 @@ static void scan_channel(struct AUnit *u)
 static void start_scan(struct AUnit *u)
 {
     if (u->scanning) return;
+    radio_wake(u);
     LOG("scan start\n");
     u->scanning = TRUE;
     u->scan_idx = 0;
@@ -1006,6 +1078,7 @@ static struct bss *pick_bss(struct AUnit *u)
 
 static void start_join(struct AUnit *u)
 {
+    radio_wake(u);
     u->jtries = 0;
     u->jstate = J_SCAN;
     if (!u->scanning)
@@ -1223,16 +1296,41 @@ static void rx_mgmt(struct AUnit *u, uint8 *f, uint32 len, int32 jssi)
     case 11:                                          /* authentication */
         if (u->jstate == J_AUTH && len >= 30)
         {
-            uint16 seq = f[26] | (f[27] << 8), st = f[28] | (f[29] << 8);
-            LOG("auth response: seq %ld status %ld\n", (uint32)seq, (uint32)st);
-            if (seq == 2 && st == 0)
+            uint16 alg = f[24] | (f[25] << 8), seq = f[26] | (f[27] << 8), st = f[28] | (f[29] << 8);
+            LOG("auth response: algorithm %ld seq %ld status %ld\n", (uint32)alg, (uint32)seq, (uint32)st);
+            if (alg == 1 && seq == 2 && st == 0 && len >= 32 && f[30] == 16 && len >= 32U + f[31] && wep_on(u))
+            {
+                /* shared key: send the challenge back, WEP-encrypted */
+                struct wepkey *w = &u->wep[u->wep_tx];
+                uint8 *a = u->txframe;
+                uint32 n = mgmt_hdr(u, a, 11, u->cur.bssid, u->cur.bssid);
+                a[n++] = 1; a[n++] = 0; a[n++] = 3; a[n++] = 0; a[n++] = 0; a[n++] = 0;
+                memcpy(a + n, f + 30, 2 + f[31]); n += 2 + f[31];
+                a[2] = 0x3A; a[3] = 0x01;
+                n = wep_encrypt(w->k, w->len, u->wep_tx, next_wep_iv(u), a, n);
+                u->jdeadline = u->now + JOIN_TIMEOUT;
+                tx_frame(u, a, n, RATE_CCK_1M, RATE_CCK_1M, TK_MGMT);
+            }
+            else if (st == 13 && wep_on(u))
+            {
+                /* the AP does not do this algorithm: try the other one */
+                u->shared_auth = !u->shared_auth;
+                LOG("auth: trying %s\n", u->shared_auth ? (STRPTR)"shared key" : (STRPTR)"open system");
+                u->jdeadline = u->now + JOIN_TIMEOUT;
+                send_auth(u);
+            }
+            else if (st == 0 && ((alg == 0 && seq == 2) || (alg == 1 && seq == 4)))
             {
                 u->jstate = J_ASSOC;
                 u->jtries = 1;
                 u->jdeadline = u->now + JOIN_TIMEOUT;
                 send_assoc(u);
             }
-            else { u->jstate = J_IDLE; u->jretry_at = u->now + 3000; }
+            else
+            {
+                if (alg == 1 && st == 15) LOG("auth: challenge failed (wrong WEP key?)\n");
+                u->jstate = J_IDLE; u->jretry_at = u->now + 3000;
+            }
         }
         break;
     case 1: case 3:                                   /* (re)association response */
@@ -1291,8 +1389,11 @@ static void rx_data(struct AUnit *u, uint8 *f, uint32 len)
 {
     uint32 hl = 24, plen;
     uint8 *p, *e = u->ethbuf;
-    uint16 seq, type;
-    BOOL prot = (f[1] & 0x40) != 0;
+    uint16 seq, type, sn;
+    uint8 frag;
+    BOOL prot = (f[1] & 0x40) != 0, more = (f[1] & 0x04) != 0, qos;
+    struct wkey *k = NULL;
+    uint64 pn = 0;
 
     if (u->jstate != J_RUN) return;
     if ((f[1] & 3) != 2) return;                      /* FromDS only */
@@ -1300,38 +1401,100 @@ static void rx_data(struct AUnit *u, uint8 *f, uint32 len)
     if (!is_group(f + 4) && memcmp(f + 4, u->cur_addr, 6)) return;
     if (is_group(f + 4) && !memcmp(f + 16, u->cur_addr, 6)) return;   /* our own broadcast */
     if (f[0] & 0x40) return;                          /* no data (null) */
-    if (f[0] & 0x80) hl += 2;                         /* QoS */
+    qos = (f[0] & 0x80) != 0;
+    if (qos) hl += 2;                                 /* QoS */
     seq = f[22] | (f[23] << 8);
+    frag = seq & 0x0F;
+    sn = seq >> 4;
     if (!is_group(f + 4)) u->d_rx++;
     if (!is_group(f + 4))                             /* group frames are never retried */
     {
         if ((f[1] & 0x08) && seq == u->last_seq) { u->d_dup++; return; }  /* retry of a frame we have */
         u->last_seq = seq;
     }
+    /* a fragment after the first: only as the next one of the MSDU being put together */
+    if (frag && (!u->frag_on || u->frag_sn != sn || u->frag_next != frag || u->frag_prot != prot ||
+                 u->now - u->frag_at > 1000))
+    {
+        u->frag_on = FALSE;
+        return;
+    }
 
     if (prot)
     {
-        struct wkey *k = is_group(f + 4) ? &u->gtk[(f[hl + 3] >> 6) & 3] : &u->ptk;
-        uint64 pn;
-        if (!k->set || (k->type != S2ENC_CCMP && k->type != S2ENC_TKIP)) { u->stats.BadData++; return; }
-        if (k->type == S2ENC_TKIP)
+        if (len < hl + 4) { u->stats.BadData++; return; }
+        if (!(f[hl + 3] & 0x20))
         {
-            int st;
-            /* one replay counter: we never negotiate QoS */
-            len = tkip_decrypt(&k->tkip, f, len, (f[0] & 0x80) ? 0 : k->rx_pn, &pn, &st);
-            if (st == TKIP_REPLAY) { u->d_dup++; return; }
-            if (st == TKIP_BAD_MIC) { tkip_mic_failure(u, is_group(f + 4)); return; }
-            if (!len) { u->stats.BadData++; return; }
-            k->rx_pn = pn;
+            /* WEP: no extended IV */
+            struct wepkey *w = &u->wep[(f[hl + 3] >> 6) & 3];
+            if (!w->len || u->ptk.set) { u->stats.BadData++; return; }
+            if (!(len = wep_decrypt(w->k, w->len, f, len))) { u->stats.BadData++; return; }
         }
         else
         {
-            len = ccmp_decrypt(&k->aes, f, len, &pn);
-            if (!len) { u->stats.BadData++; LOG("CCMP MIC failure\n"); return; }
-            /* replay protection: the PN must increase (one counter: we never negotiate QoS) */
-            if (!(f[0] & 0x80) && pn <= k->rx_pn) { u->d_dup++; return; }
-            k->rx_pn = pn;
+            /* one replay counter (we never negotiate QoS); a later fragment
+               must come after the one before it */
+            uint64 last;
+            k = is_group(f + 4) ? &u->gtk[(f[hl + 3] >> 6) & 3] : &u->ptk;
+            if (!k->set || (k->type != S2ENC_CCMP && k->type != S2ENC_TKIP)) { u->stats.BadData++; return; }
+            if (frag && u->frag_key != k) { u->frag_on = FALSE; return; }
+            last = qos ? 0 : frag ? u->frag_pn : k->rx_pn;
+            if (k->type == S2ENC_TKIP)
+            {
+                int st;
+                len = tkip_decrypt(&k->tkip, f, len, last, &pn, &st);
+                if (st == TKIP_REPLAY) { u->d_dup++; return; }
+                if (!len) { u->stats.BadData++; return; }
+            }
+            else
+            {
+                len = ccmp_decrypt(&k->aes, f, len, &pn);
+                if (!len) { u->stats.BadData++; LOG("CCMP MIC failure\n"); return; }
+                /* fragments of one MSDU carry consecutive PNs */
+                if (!qos && (frag ? pn != last + 1 : pn <= last)) { u->d_dup++; return; }
+            }
         }
+    }
+
+    if (frag || more)
+    {
+        if (len < hl) return;
+        if (!frag)
+        {
+            if (len > sizeof(u->fragbuf)) { u->frag_on = FALSE; return; }
+            memcpy(u->fragbuf, f, len);
+            u->frag_len = len;
+            u->frag_on = TRUE;
+            u->frag_sn = sn;
+            u->frag_prot = prot;
+            u->frag_key = k;
+            u->frag_at = u->now;
+        }
+        else
+        {
+            if (u->frag_len + len - hl > sizeof(u->fragbuf)) { u->frag_on = FALSE; u->stats.BadData++; return; }
+            memcpy(u->fragbuf + u->frag_len, f + hl, len - hl);
+            u->frag_len += len - hl;
+        }
+        u->frag_next = frag + 1;
+        u->frag_pn = pn;
+        if (more) return;
+        u->frag_on = FALSE;
+        f = u->fragbuf;
+        len = u->frag_len;
+        f[1] &= ~0x04;
+    }
+    if (k)
+    {
+        /* the whole MSDU is here: TKIP checks its MIC, then the replay
+           counter moves on (only for an MSDU that passed every check) */
+        if (k->type == S2ENC_TKIP)
+        {
+            uint32 l = tkip_check_mic(&k->tkip, f, len);
+            if (!l) { tkip_mic_failure(u, is_group(f + 4)); return; }
+            len = l;
+        }
+        k->rx_pn = pn;
     }
     if (len < hl + 8) return;
     p = f + hl;
@@ -1342,7 +1505,7 @@ static void rx_data(struct AUnit *u, uint8 *f, uint32 len)
         p += 8; plen -= 8;
     }
     else return;
-    if (!prot && u->ptk.set && type != 0x888E) return;    /* plaintext after keys */
+    if (!prot && (u->ptk.set || wep_on(u)) && type != 0x888E) return;    /* plaintext after keys */
     if (plen > ETH_MTU) return;
     memcpy(e, f + 4, 6);                              /* DA = A1 */
     memcpy(e + 6, f + 16, 6);                         /* SA = A3 */
@@ -1494,6 +1657,9 @@ static void set_options(struct AUnit *u, struct IOSana2Req *r)
         case S2INFO_Encryption:
             u->want_enc = t->ti_Data;
             break;
+        case S2INFO_DefaultKeyNo:
+            u->wep_tx = t->ti_Data & 3;
+            break;
         case S2INFO_Disassociate:
             leave = t->ti_Data != 0;
             break;
@@ -1516,6 +1682,7 @@ static void set_options(struct AUnit *u, struct IOSana2Req *r)
             if (u->jstate == J_RUN) { send_deauth(u, 12, 3); disconnected(u, "new options"); }
             u->jstate = J_IDLE;
             u->jretry_at = u->now;
+            u->shared_auth = FALSE;
         }
     }
     reply(r, 0, 0);
@@ -1535,12 +1702,22 @@ static void set_key(struct AUnit *u, struct IOSana2Req *r)
         pairwise ? (STRPTR)"pairwise" : (STRPTR)"group");
     if (r->ios2_StatData && readable(r->ios2_StatData)) log_hex("  rx counter", r->ios2_StatData, 8);
     if (idx > 3) { reply(r, S2ERR_BAD_ARGUMENT, S2WERR_GENERIC_ERROR); return; }
+    if (type == S2ENC_WEP)
+    {
+        /* WEP keys are the four default keys, whatever the address */
+        if ((len != 5 && len != 13) || !r->ios2_Data) { reply(r, S2ERR_BAD_ARGUMENT, S2WERR_GENERIC_ERROR); return; }
+        u->wep[idx].len = len;
+        memcpy(u->wep[idx].k, r->ios2_Data, len);
+        LOG("  WEP-%ld key %ld\n", len == 5 ? 40L : 104L, idx);
+        reply(r, 0, 0);
+        return;
+    }
     k = pairwise ? &u->ptk : &u->gtk[idx];
     memset(k, 0, sizeof(*k));
-    if (type == S2ENC_NONE || len == 0) { reply(r, 0, 0); return; }
+    if (type == S2ENC_NONE || len == 0) { u->wep[idx].len = 0; reply(r, 0, 0); return; }
     if (!((type == S2ENC_CCMP && len >= 16) || (type == S2ENC_TKIP && len >= 32)))
     {
-        LOG("  key type %ld length %ld not supported (CCMP, TKIP)\n", type, len);
+        LOG("  key type %ld length %ld not supported (CCMP, TKIP, WEP)\n", type, len);
         reply(r, S2ERR_NOT_SUPPORTED, S2WERR_GENERIC_ERROR);
         return;
     }
@@ -2033,6 +2210,7 @@ static void main_loop(struct AUnit *u)
                 else scan_channel(u);
             }
             join_tick(u);
+            radio_policy(u);
             if (u->now - last_report >= 10000)
             {
                 last_report = u->now;
@@ -2111,12 +2289,13 @@ static BOOL unit_start(struct AUnit *u)
     u->expbase = NULL; u->ITimer = NULL;
     u->irq_installed = FALSE; u->irq_reason = u->irq_dma = u->irq_count = 0;
     u->tport = NULL; u->treq = NULL; u->timer_open = u->timer_busy = FALSE;
-    u->now = 0;
+    u->now = u->idle_since = 0;
     u->configured = u->online = FALSE;
     memset(&u->stats, 0, sizeof(u->stats));
     u->bsstab = NULL; u->nbss = 0;
     u->scanning = FALSE; u->scan_count = 0;
     u->want = FALSE; u->want_ssid_len = 0; u->want_bssid_set = FALSE; u->wpa_ie_len = 0;
+    memset(u->wep, 0, sizeof(u->wep)); u->wep_tx = 0; u->shared_auth = FALSE; u->frag_on = FALSE;
     u->jstate = J_IDLE; u->jretry_at = 0;
     memset(&u->cur, 0, sizeof(u->cur));
     clear_keys(u);

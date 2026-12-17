@@ -23,7 +23,7 @@ void *memcpy(void *d, const void *s, unsigned long n) { uint8 *p = d; const uint
 
 static BOOL copy_fn(APTR to, APTR from, ULONG n) { memcpy(to, from, n); return TRUE; }
 
-enum { ARG_SCAN, ARG_JOIN, ARG_WAIT, ARG_COUNT };
+enum { ARG_SCAN, ARG_JOIN, ARG_WAIT, ARG_HOLD, ARG_COUNT };
 
 static void print_net(struct TagItem *t)
 {
@@ -63,7 +63,7 @@ int32 _start(STRPTR argstr, int32 arglen, struct ExecBase *sysbase)
     IExec = (struct ExecIFace *)sysbase->MainInterface;
     if (!(DOSBase = IExec->OpenLibrary("dos.library", 50))) return RETURN_FAIL;
     if (!(IDOS = (struct DOSIFace *)IExec->GetInterface(DOSBase, "main", 1, NULL))) return RETURN_FAIL;
-    if (!(rda = IDOS->ReadArgs("SCAN/S,JOIN/K,WAIT/N", args, NULL))) { IDOS->PrintFault(IDOS->IoErr(), "airtest"); goto out; }
+    if (!(rda = IDOS->ReadArgs("SCAN/S,JOIN/K,WAIT/N,HOLD/N", args, NULL))) { IDOS->PrintFault(IDOS->IoErr(), "airtest"); goto out; }
 
     if (!(port = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE))) goto out;
     if (!(req = IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct IOSana2Req), ASOIOR_ReplyPort, port, TAG_DONE))) goto out;
@@ -75,6 +75,9 @@ int32 _start(STRPTR argstr, int32 arglen, struct ExecBase *sysbase)
 
     if (args[ARG_SCAN])
     {
+      ULONG pass, hold = args[ARG_HOLD] ? *(LONG *)args[ARG_HOLD] : 0;
+      for (pass = 0; pass < (hold ? 2UL : 1UL); pass++)
+      {
         APTR pool = IExec->AllocSysObjectTags(ASOT_MEMPOOL, ASOPOOL_Puddle, 4096, ASOPOOL_Threshold, 2048, TAG_DONE);
         struct TagItem **nets;
         ULONG i, n;
@@ -93,6 +96,12 @@ int32 _start(STRPTR argstr, int32 arglen, struct ExecBase *sysbase)
             rc = RETURN_OK;
         }
         IExec->FreeSysObject(ASOT_MEMPOOL, pool);
+        if (hold && !pass)
+        {
+            IDOS->Printf("holding the device open for %ld s...\n", hold);
+            IDOS->Delay(hold * 50);
+        }
+      }
     }
 
     if (args[ARG_JOIN])

@@ -216,3 +216,291 @@ uint32 ccmp_decrypt(const struct aes128 *k, uint8 *f, uint32 flen, uint64 *pn64)
     f[1] &= ~0x40;
     return hl + clen;
 }
+
+/* ---- TKIP ---------------------------------------------------------------- */
+/*
+ * TKIP as IEEE 802.11 specifies it: the two-phase per-packet key mixing,
+ * RC4 with the CRC-32 ICV, the 48-bit TSC carried in the extended IV, and
+ * the Michael MIC over DA, SA, priority and the MSDU. Frames are not
+ * fragmented, so every MPDU is a whole MSDU and carries its MIC.
+ */
+
+static uint16 tsbox[256];         /* (2s << 8) | 3s, s = the AES S-box */
+static uint32 crctab[256];
+static BOOL tkip_ready;
+
+static void tkip_init(void)
+{
+    uint32 i, j, c;
+    for (i = 0; i < 256; i++)
+    {
+        uint8 s = sbox[i], s2 = xtime(s);
+        tsbox[i] = (uint16)((s2 << 8) | (uint8)(s2 ^ s));
+        for (c = i, j = 0; j < 8; j++) c = (c & 1) ? (c >> 1) ^ 0xEDB88320 : c >> 1;
+        crctab[i] = c;
+    }
+    tkip_ready = TRUE;
+}
+
+#define MK16(hi, lo) ((uint16)(((hi) << 8) | (lo)))
+static uint16 tk_s(uint16 v)
+{
+    uint16 hi = tsbox[v >> 8];
+    return (uint16)(tsbox[v & 0xFF] ^ (uint16)((hi << 8) | (hi >> 8)));
+}
+static uint16 ror1(uint16 v) { return (uint16)((v >> 1) | (v << 15)); }
+
+/* Phase 1: TTAK from the TK, the transmitter address and IV32. */
+static void tkip_phase1(uint16 *p1k, const uint8 *tk, const uint8 *ta, uint32 iv32)
+{
+    uint32 i, j;
+    p1k[0] = (uint16)iv32;
+    p1k[1] = (uint16)(iv32 >> 16);
+    p1k[2] = MK16(ta[1], ta[0]);
+    p1k[3] = MK16(ta[3], ta[2]);
+    p1k[4] = MK16(ta[5], ta[4]);
+    for (i = 0; i < 8; i++)
+    {
+        j = 2 * (i & 1);
+        p1k[0] += tk_s(p1k[4] ^ MK16(tk[1 + j], tk[0 + j]));
+        p1k[1] += tk_s(p1k[0] ^ MK16(tk[5 + j], tk[4 + j]));
+        p1k[2] += tk_s(p1k[1] ^ MK16(tk[9 + j], tk[8 + j]));
+        p1k[3] += tk_s(p1k[2] ^ MK16(tk[13 + j], tk[12 + j]));
+        p1k[4] += tk_s(p1k[3] ^ MK16(tk[1 + j], tk[0 + j])) + (uint16)i;
+    }
+}
+
+/* Phase 2: the 128-bit RC4 key for one packet. */
+static void tkip_phase2(uint8 *rc4key, const uint8 *tk, const uint16 *p1k, uint16 iv16)
+{
+    uint16 ppk[6];
+    uint32 i;
+    for (i = 0; i < 5; i++) ppk[i] = p1k[i];
+    ppk[5] = (uint16)(p1k[4] + iv16);
+    ppk[0] += tk_s(ppk[5] ^ MK16(tk[1], tk[0]));
+    ppk[1] += tk_s(ppk[0] ^ MK16(tk[3], tk[2]));
+    ppk[2] += tk_s(ppk[1] ^ MK16(tk[5], tk[4]));
+    ppk[3] += tk_s(ppk[2] ^ MK16(tk[7], tk[6]));
+    ppk[4] += tk_s(ppk[3] ^ MK16(tk[9], tk[8]));
+    ppk[5] += tk_s(ppk[4] ^ MK16(tk[11], tk[10]));
+    ppk[0] += ror1(ppk[5] ^ MK16(tk[13], tk[12]));
+    ppk[1] += ror1(ppk[0] ^ MK16(tk[15], tk[14]));
+    ppk[2] += ror1(ppk[1]);
+    ppk[3] += ror1(ppk[2]);
+    ppk[4] += ror1(ppk[3]);
+    ppk[5] += ror1(ppk[4]);
+    rc4key[0] = (uint8)(iv16 >> 8);
+    rc4key[1] = (uint8)(((iv16 >> 8) | 0x20) & 0x7F);
+    rc4key[2] = (uint8)iv16;
+    rc4key[3] = (uint8)((ppk[5] ^ MK16(tk[1], tk[0])) >> 1);
+    for (i = 0; i < 6; i++)
+    {
+        rc4key[4 + 2 * i] = (uint8)ppk[i];
+        rc4key[5 + 2 * i] = (uint8)(ppk[i] >> 8);
+    }
+}
+
+static void rc4(const uint8 *key, uint8 *data, uint32 len)
+{
+    uint8 s[256], t;
+    uint32 i, j, k;
+    for (i = 0; i < 256; i++) s[i] = (uint8)i;
+    for (i = j = 0; i < 256; i++)
+    {
+        j = (j + s[i] + key[i & 15]) & 0xFF;
+        t = s[i]; s[i] = s[j]; s[j] = t;
+    }
+    for (i = j = k = 0; k < len; k++)
+    {
+        i = (i + 1) & 0xFF;
+        j = (j + s[i]) & 0xFF;
+        t = s[i]; s[i] = s[j]; s[j] = t;
+        data[k] ^= s[(s[i] + s[j]) & 0xFF];
+    }
+}
+
+static uint32 crc32(const uint8 *p, uint32 len)
+{
+    uint32 c = 0xFFFFFFFF;
+    while (len--) c = crctab[(c ^ *p++) & 0xFF] ^ (c >> 8);
+    return ~c;
+}
+
+/* ---- Michael ---- */
+
+static uint32 rol32(uint32 v, uint32 n) { return (v << n) | (v >> (32 - n)); }
+static uint32 get_le32(const uint8 *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32)p[3] << 24); }
+static void put_le32(uint8 *p, uint32 v) { p[0] = (uint8)v; p[1] = (uint8)(v >> 8); p[2] = (uint8)(v >> 16); p[3] = (uint8)(v >> 24); }
+
+struct michael { uint32 l, r, m; uint32 nb; };
+
+static void mic_block(struct michael *s, uint32 m)
+{
+    uint32 l = s->l ^ m, r = s->r;
+    r ^= rol32(l, 17); l += r;
+    r ^= ((l & 0xFF00FF00) >> 8) | ((l & 0x00FF00FF) << 8); l += r;
+    r ^= rol32(l, 3); l += r;
+    r ^= rol32(l, 30); l += r;
+    s->l = l; s->r = r;
+}
+
+static void mic_start(struct michael *s, const uint8 *key)
+{
+    s->l = get_le32(key); s->r = get_le32(key + 4); s->m = 0; s->nb = 0;
+}
+
+static void mic_add(struct michael *s, const uint8 *p, uint32 len)
+{
+    while (len--)
+    {
+        s->m |= (uint32)*p++ << (8 * s->nb);
+        if (++s->nb == 4) { mic_block(s, s->m); s->m = 0; s->nb = 0; }
+    }
+}
+
+static void mic_end(struct michael *s, uint8 *mic)
+{
+    static const uint8 pad[8] = { 0x5A, 0, 0, 0, 0, 0, 0, 0 };
+    mic_add(s, pad, 5);                     /* 0x5A and at least 4 zeros, */
+    while (s->nb) mic_add(s, pad + 1, 1);   /* up to a whole word */
+    put_le32(mic, s->l); put_le32(mic + 4, s->r);
+}
+
+void michael_mic(const uint8 *key, const uint8 *data, uint32 len, uint8 *mic)
+{
+    struct michael s;
+    mic_start(&s, key);
+    mic_add(&s, data, len);
+    mic_end(&s, mic);
+}
+
+/* DA, SA and priority of a data frame, as the MIC covers them */
+static void mic_hdr(const uint8 *f, uint8 *h)
+{
+    const uint8 *da, *sa;
+    uint32 i, hl = hdrlen(f);
+    switch (f[1] & 3)
+    {
+    case 0:  da = f + 4;  sa = f + 10; break;
+    case 1:  da = f + 16; sa = f + 10; break;   /* ToDS */
+    case 2:  da = f + 4;  sa = f + 16; break;   /* FromDS */
+    default: da = f + 16; sa = f + 24; break;
+    }
+    for (i = 0; i < 6; i++) { h[i] = da[i]; h[6 + i] = sa[i]; }
+    h[12] = ((f[0] & 0x0C) == 0x08 && (f[0] & 0x80)) ? (f[hl - 2] & 0x0F) : 0;
+    h[13] = h[14] = h[15] = 0;
+}
+
+void tkip_setkey(struct tkip *k, const uint8 *key, BOOL authenticator_tx)
+{
+    uint32 i;
+    if (!tkip_ready) tkip_init();
+    for (i = 0; i < 16; i++) k->tk[i] = key[i];
+    /* bytes 16..23: the MIC key for frames from the authenticator (the AP),
+       bytes 24..31: for frames from the supplicant (us) */
+    for (i = 0; i < 8; i++)
+    {
+        k->rxmic[i] = key[authenticator_tx ? 24 + i : 16 + i];
+        k->txmic[i] = key[authenticator_tx ? 16 + i : 24 + i];
+    }
+    k->tx_ok = k->rx_ok = FALSE;
+}
+
+static const uint16 *p1k_for(struct tkip *k, BOOL tx, const uint8 *ta, uint32 iv32)
+{
+    uint16 *p1k = tx ? k->tx_p1k : k->rx_p1k;
+    uint8 *cta = tx ? k->tx_ta : k->rx_ta;
+    uint32 *civ = tx ? &k->tx_iv32 : &k->rx_iv32;
+    BOOL *ok = tx ? &k->tx_ok : &k->rx_ok;
+    uint32 i;
+    for (i = 0; i < 6 && cta[i] == ta[i]; i++) ;
+    if (!*ok || *civ != iv32 || i < 6)
+    {
+        tkip_phase1(p1k, k->tk, ta, iv32);
+        for (i = 0; i < 6; i++) cta[i] = ta[i];
+        *civ = iv32;
+        *ok = TRUE;
+    }
+    return p1k;
+}
+
+/* f: header (hl bytes) and plaintext MSDU, with room for 20 more bytes.
+   Adds the extended IV, the MIC and the ICV, encrypts, sets Protected.
+   Returns the new length. */
+uint32 tkip_encrypt(struct tkip *k, uint8 keyid, uint64 tsc, uint8 *f, uint32 flen)
+{
+    uint32 hl = hdrlen(f), plen = flen - hl, i, icv;
+    uint8 *body = f + hl + 8, h[16], rc4key[16];
+    struct michael s;
+    uint16 iv16 = (uint16)tsc;
+    uint32 iv32 = (uint32)(tsc >> 16);
+
+    if (!tkip_ready) tkip_init();
+    for (i = plen; i-- > 0; ) body[i] = f[hl + i];        /* move up by 8 */
+    f[1] |= 0x40;
+    f[hl] = (uint8)(iv16 >> 8);
+    f[hl + 1] = (uint8)(((iv16 >> 8) | 0x20) & 0x7F);
+    f[hl + 2] = (uint8)iv16;
+    f[hl + 3] = (uint8)(0x20 | (keyid << 6));
+    put_le32(f + hl + 4, iv32);
+
+    mic_hdr(f, h);
+    mic_start(&s, k->txmic);
+    mic_add(&s, h, 16);
+    mic_add(&s, body, plen);
+    mic_end(&s, body + plen);
+    plen += 8;
+    icv = crc32(body, plen);
+    put_le32(body + plen, icv);
+    plen += 4;
+
+    tkip_phase2(rc4key, k->tk, p1k_for(k, TRUE, f + 10, iv32), iv16);
+    rc4(rc4key, body, plen);
+    return hl + 8 + plen;
+}
+
+/* In-place decrypt of a protected frame (no FCS). Checks the ICV, then that
+   the TSC is above last_tsc, then the MIC. Returns the new length (IV, MIC
+   and ICV removed) with *status TKIP_OK, or 0 with *status saying why. */
+uint32 tkip_decrypt(struct tkip *k, uint8 *f, uint32 flen, uint64 last_tsc, uint64 *tsc, int *status)
+{
+    uint32 hl = hdrlen(f), clen, i, iv32;
+    uint8 *body, h[16], rc4key[16], mic[8];
+    uint16 iv16;
+    struct michael s;
+
+    if (!tkip_ready) tkip_init();
+    *status = TKIP_BAD;
+    if (flen < hl + 8 + 12 || !(f[hl + 3] & 0x20)) return 0;
+    if (f[1] & 0x04) return 0;                  /* more fragments: not supported */
+    if (f[22] & 0x0F) return 0;                 /* a fragment */
+    iv16 = MK16(f[hl], f[hl + 2]);
+    iv32 = get_le32(f + hl + 4);
+    *tsc = ((uint64)iv32 << 16) | iv16;
+    body = f + hl + 8;
+    clen = flen - hl - 8;
+
+    tkip_phase2(rc4key, k->tk, p1k_for(k, FALSE, f + 10, iv32), iv16);
+    rc4(rc4key, body, clen);
+    if (crc32(body, clen - 4) != get_le32(body + clen - 4))
+    {
+        k->rx_ok = FALSE;                       /* maybe a forged IV32: redo phase 1 next time */
+        *status = TKIP_BAD_ICV;
+        return 0;
+    }
+    clen -= 4;
+    if (*tsc <= last_tsc) { *status = TKIP_REPLAY; return 0; }
+
+    mic_hdr(f, h);
+    mic_start(&s, k->rxmic);
+    mic_add(&s, h, 16);
+    mic_add(&s, body, clen - 8);
+    mic_end(&s, mic);
+    for (i = 0; i < 8; i++)
+        if (mic[i] != body[clen - 8 + i]) { *status = TKIP_BAD_MIC; return 0; }
+    clen -= 8;
+    for (i = 0; i < clen; i++) f[hl + i] = body[i];
+    f[1] &= ~0x40;
+    *status = TKIP_OK;
+    return hl + clen;
+}

@@ -4,7 +4,7 @@
  *
  * The card is run as a "hard-MAC" style SANA-II wireless device: the driver
  * scans, authenticates (open system) and associates itself, converts between
- * Ethernet and 802.11 frames and does CCMP in software. WPA/WPA2 key
+ * Ethernet and 802.11 frames and does CCMP and TKIP in software. WPA/WPA2 key
  * negotiation is left to WirelessManager, which talks to the driver through
  * the SANA-II wireless commands and sends/receives EAPOL frames (packet type
  * 0x888E) through CMD_WRITE/CMD_READ.
@@ -62,8 +62,8 @@
 
 #define DEVNAME   "airport.device"
 #define VERSION   0
-#define REVISION  47
-#define VSTRING   "airport.device 0.47 (17.12.2026)"
+#define REVISION  48
+#define VSTRING   "airport.device 0.48 (17.12.2026)"
 
 #define ETH_HLEN       14
 #define ETH_MTU        1500
@@ -112,6 +112,7 @@ struct wkey
     BOOL set;
     uint8 type;
     struct aes128 aes;
+    struct tkip tkip;
     uint64 rx_pn;
 };
 
@@ -181,6 +182,13 @@ struct AUnit
 
     struct wkey ptk, gtk[4];
     uint64 tx_pn;
+    uint32 mic_fail_at, tkip_hold_until;    /* TKIP countermeasures (ms) */
+    /* link checks while associated: the AP's beacon timestamp and security
+       IEs (a restarted or reconfigured AP has forgotten us without saying so) */
+    uint64 run_tsf;
+    uint32 run_sec;
+    BOOL run_tsf_known, run_sec_known;
+    BOOL mic_failed, tkip_hold;
 
     /* transmit accounting (PIO queue 1) */
     uint16 cookie;
@@ -814,7 +822,7 @@ static BOOL tx_data(struct AUnit *u, const uint8 *dst, uint16 type, const uint8 
     uint8 *f = u->txframe;
     uint32 n = 24;
     *bad = FALSE;
-    if (!tx_room(u, 24 + 8 + 8 + dlen + 8)) return FALSE;
+    if (!tx_room(u, 24 + 8 + 8 + dlen + 12)) return FALSE;
     f[0] = 0x08; f[1] = 0x01;                              /* data, ToDS */
     f[2] = 0; f[3] = 0;
     memcpy(f + 4, u->cur.bssid, 6);
@@ -830,6 +838,8 @@ static BOOL tx_data(struct AUnit *u, const uint8 *dst, uint16 type, const uint8 
     n += dlen;
     if (u->ptk.set && u->ptk.type == S2ENC_CCMP)
     { uint32 t0 = tb(); n = ccmp_encrypt(&u->ptk.aes, 0, ++u->tx_pn, f, n); u->pf_enc += tb() - t0; u->pf_encn++; }
+    else if (u->ptk.set && u->ptk.type == S2ENC_TKIP)
+    { uint32 t0 = tb(); n = tkip_encrypt(&u->ptk.tkip, 0, ++u->tx_pn, f, n); u->pf_enc += tb() - t0; u->pf_encn++; }
     rc_pick(u);
     if (!tx_frame(u, f, n, u->tx_ri == RC_NONE ? u->data_rate : u->rc_rate[u->tx_ri],
                   u->tx_fi == RC_NONE ? u->data_fbrate : u->rc_rate[u->tx_fi], TK_DATA)) return FALSE;
@@ -1157,6 +1167,8 @@ static void join_tick(struct AUnit *u)
     switch (u->jstate)
     {
     case J_IDLE:
+        if (u->tkip_hold && (int32)(u->now - u->tkip_hold_until) < 0) break;   /* countermeasures */
+        u->tkip_hold = FALSE;
         if ((int32)(u->now - u->jretry_at) >= 0) start_join(u);
         break;
     case J_AUTH:
@@ -1220,6 +1232,45 @@ static void send_null(struct AUnit *u)
     tx_frame(u, f, 24, RATE_CCK_1M, RATE_CCK_1M, TK_MGMT);
 }
 
+/* FNV-1a over the RSN and WPA IEs of a beacon */
+static uint32 sec_ies_hash(const uint8 *f, uint32 len)
+{
+    uint32 h = 2166136261u, i = 36, j;
+    while (i + 2 <= len && i + 2 + f[i + 1] <= len)
+    {
+        if (f[i] == 48 || (f[i] == 221 && f[i + 1] >= 4 && f[i + 2] == 0x00 && f[i + 3] == 0x50 &&
+                           f[i + 4] == 0xF2 && f[i + 5] == 1))
+            for (j = 0; j < 2u + f[i + 1]; j++) h = (h ^ f[i + j]) * 16777619u;
+        i += 2 + f[i + 1];
+    }
+    return h;
+}
+
+/* A beacon from our AP whose timestamp went backwards (the AP restarted)
+   or whose security IEs changed (reconfigured) since we joined: the AP no
+   longer knows us, though it may not tell us. */
+static BOOL beacon_says_forgotten(struct AUnit *u, const uint8 *f, uint32 len)
+{
+    uint64 tsf = 0;
+    uint32 i, sec = sec_ies_hash(f, len);
+    for (i = 8; i-- > 0; ) tsf = (tsf << 8) | f[24 + i];
+    if (u->run_tsf_known && tsf + 1000000 < u->run_tsf)
+    {
+        LOG("AP beacon timestamp went back from %ld s to %ld s\n", (int32)(u->run_tsf / 1000000), (int32)(tsf / 1000000));
+        return TRUE;
+    }
+    u->run_tsf = tsf;
+    u->run_tsf_known = TRUE;
+    if (u->run_sec_known && sec != u->run_sec)
+    {
+        LOG("AP security settings changed in its beacons\n");
+        return TRUE;
+    }
+    u->run_sec = sec;
+    u->run_sec_known = TRUE;
+    return FALSE;
+}
+
 static void rx_mgmt(struct AUnit *u, uint8 *f, uint32 len, int32 jssi)
 {
     uint8 sub = f[0] >> 4;
@@ -1232,6 +1283,12 @@ static void rx_mgmt(struct AUnit *u, uint8 *f, uint32 len, int32 jssi)
         if (u->jstate == J_RUN && from_cur)
         {
             u->last_beacon = u->now; u->cur_jssi = jssi;
+            if (sub == 8 && len > 36 && beacon_says_forgotten(u, f, len))
+            {
+                send_deauth(u, 12, 3);
+                disconnected(u, "AP restarted or reconfigured");
+                return;
+            }
             if (sub == 8 && len > 36)
             {
                 /* TIM: does the AP hold frames for our AID (= thinks we sleep)? */
@@ -1293,6 +1350,7 @@ static void rx_mgmt(struct AUnit *u, uint8 *f, uint32 len, int32 jssi)
                 u->last_alive = u->now;
                 u->last_beacon = u->now;
                 u->last_seq = 0xFFFF;
+                u->run_tsf_known = u->run_sec_known = FALSE;
                 fire_event(u, S2EVENT_CONNECT);
             }
             else { u->jstate = J_IDLE; u->jretry_at = u->now + 3000; }
@@ -1307,6 +1365,27 @@ static void rx_mgmt(struct AUnit *u, uint8 *f, uint32 len, int32 jssi)
         }
         break;
     }
+}
+
+/* A TKIP frame with a good ICV and a new TSC but a bad Michael MIC: an
+   attack on the key, or a broken AP. A second one within 60 s starts the
+   countermeasures: leave the network and stay away for 60 s.
+   (The failure report to the AP is an EAPOL-Key frame that only the
+   supplicant can sign; WirelessManager does not get to send it.) */
+static void tkip_mic_failure(struct AUnit *u, BOOL group)
+{
+    BOOL second = u->mic_failed && (u->now - u->mic_fail_at) < 60000;
+    u->stats.BadData++;
+    LOG("TKIP MIC failure (%s key)%s\n", group ? (STRPTR)"group" : (STRPTR)"pairwise",
+        second ? (STRPTR)": second within 60 s, countermeasures for 60 s" : (STRPTR)"");
+    u->mic_failed = TRUE;
+    u->mic_fail_at = u->now;
+    if (!second) return;
+    send_deauth(u, 12, 14);                         /* reason: MIC failure */
+    disconnected(u, "TKIP countermeasures");
+    u->tkip_hold = TRUE;
+    u->tkip_hold_until = u->now + 60000;
+    u->mic_failed = FALSE;
 }
 
 static void rx_data(struct AUnit *u, uint8 *f, uint32 len)
@@ -1335,14 +1414,29 @@ static void rx_data(struct AUnit *u, uint8 *f, uint32 len)
     {
         struct wkey *k = is_group(f + 4) ? &u->gtk[(f[hl + 3] >> 6) & 3] : &u->ptk;
         uint64 pn;
-        if (!k->set || k->type != S2ENC_CCMP) { u->stats.BadData++; return; }
-        uint32 t0 = tb();
-        len = ccmp_decrypt(&k->aes, f, len, &pn);
-        u->pf_dec += tb() - t0; u->pf_decn++;
-        if (!len) { u->stats.BadData++; LOG("CCMP MIC failure\n"); return; }
-        /* replay protection: the PN must increase (one counter: we never negotiate QoS) */
-        if (!(f[0] & 0x80) && pn <= k->rx_pn) { u->d_dup++; return; }
-        k->rx_pn = pn;
+        uint32 t0;
+        if (!k->set || (k->type != S2ENC_CCMP && k->type != S2ENC_TKIP)) { u->stats.BadData++; return; }
+        t0 = tb();
+        if (k->type == S2ENC_TKIP)
+        {
+            int st;
+            /* one replay counter: we never negotiate QoS */
+            len = tkip_decrypt(&k->tkip, f, len, (f[0] & 0x80) ? 0 : k->rx_pn, &pn, &st);
+            u->pf_dec += tb() - t0; u->pf_decn++;
+            if (st == TKIP_REPLAY) { u->d_dup++; return; }
+            if (st == TKIP_BAD_MIC) { tkip_mic_failure(u, is_group(f + 4)); return; }
+            if (!len) { u->stats.BadData++; return; }
+            k->rx_pn = pn;
+        }
+        else
+        {
+            len = ccmp_decrypt(&k->aes, f, len, &pn);
+            u->pf_dec += tb() - t0; u->pf_decn++;
+            if (!len) { u->stats.BadData++; LOG("CCMP MIC failure\n"); return; }
+            /* replay protection: the PN must increase (one counter: we never negotiate QoS) */
+            if (!(f[0] & 0x80) && pn <= k->rx_pn) { u->d_dup++; return; }
+            k->rx_pn = pn;
+        }
     }
     if (len < hl + 8) return;
     p = f + hl;
@@ -1729,13 +1823,14 @@ static void set_key(struct AUnit *u, struct IOSana2Req *r)
     k = pairwise ? &u->ptk : &u->gtk[idx];
     memset(k, 0, sizeof(*k));
     if (type == S2ENC_NONE || len == 0) { reply(r, 0, 0); return; }
-    if (type != S2ENC_CCMP || len < 16)
+    if (!((type == S2ENC_CCMP && len >= 16) || (type == S2ENC_TKIP && len >= 32)))
     {
-        LOG("  key type %ld not supported (CCMP only)\n", type);
+        LOG("  key type %ld length %ld not supported (CCMP, TKIP)\n", type, len);
         reply(r, S2ERR_NOT_SUPPORTED, S2WERR_GENERIC_ERROR);
         return;
     }
-    aes128_setkey(&k->aes, r->ios2_Data);
+    if (type == S2ENC_TKIP) tkip_setkey(&k->tkip, r->ios2_Data, FALSE);
+    else aes128_setkey(&k->aes, r->ios2_Data);
     k->type = type;
     k->set = TRUE;
     if (pairwise) u->tx_pn = 0;

@@ -5,7 +5,7 @@ This is a SANA-II network driver for the original AirPort Extreme card
 in G4 Macs running AmigaOS 4.1. It works with the Roadshow TCP/IP stack
 and with WirelessManager, which handles WPA/WPA2 key negotiation.
 
-**Status:** experimental. Version 0.47 joins a WPA2-PSK (AES/CCMP)
+**Status:** experimental. The driver joins a WPA2-PSK (AES/CCMP)
 802.11g network, gets an address by DHCP and moves data in both
 directions on two machines: a Mac mini G4 and a 17" PowerBook G4
 (PowerBook5,7). Other networks and machines are untested.
@@ -15,11 +15,16 @@ What it does:
 - scanning, open-system authentication and association (802.11b and g)
 - CCMP (AES) encryption and decryption in software; WirelessManager
   supplies the keys
+- TKIP (WPA) in software, for WPA networks and for WPA2 networks whose
+  group key is TKIP; untested against a real TKIP network so far. Two
+  MIC failures within 60 seconds make the driver leave the network for
+  60 seconds, as the standard requires; it cannot send the failure
+  report to the AP, which only the supplicant can sign
 - transmit rate control (picks the fastest reliable rate, up to 54 Mbit/s)
 - DMA receive; PIO transmit
 - adjacent channel interference mitigation, on by default
 
-What it does not do (yet): TKIP or WEP, ad-hoc or access point mode,
+What it does not do (yet): WEP, fragmented TKIP frames, ad-hoc or access point mode,
 power saving, the BCM4318 and later AirPort Extreme cards.
 
 ## Firmware

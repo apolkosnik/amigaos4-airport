@@ -27,6 +27,7 @@
  *                             also switchable at run time)
  *   AIRPORT_MAXRATE=<n>       advertise OFDM rates only up to n (500 kbit/s units)
  *   AIRPORT_PIO=1             receive by PIO instead of DMA (default DMA)
+ *   AIRPORT_DMAHIGH=1         test: put the RX DMA memory above 1 GB
  *   AIRPORT_ACKMAP=0          keep the microcode's ACK rate maps (test)
  *   AIRPORT_GAINFIX=1         spec TR bits around the gain dummy TX (measured worse)
  *   AIRPORT_TRACE=1           log a line per received frame for us (2000 lines)
@@ -61,8 +62,8 @@
 
 #define DEVNAME   "airport.device"
 #define VERSION   0
-#define REVISION  46
-#define VSTRING   "airport.device 0.46 (16.12.2026)"
+#define REVISION  47
+#define VSTRING   "airport.device 0.47 (17.12.2026)"
 
 #define ETH_HLEN       14
 #define ETH_MTU        1500
@@ -1986,34 +1987,94 @@ static uint32 virt_to_phys(APTR p)
 }
 
 /* RX DMA memory: a 4K-aligned ring page, then BCM_RXD_N 2K buffers (2K-aligned,
- * so none crosses a page). The 32-bit layout without address extension reaches
- * 1 GB only (spec 802.11/DMA): otherwise stay with PIO. */
+ * so none crosses a page or a 1 GB line). Without the address extension bits
+ * the card reaches only the first 1 GB (spec 802.11/DMA), and exec cannot be
+ * asked for memory below a physical address: try a few blocks and keep the
+ * first one that lies below 1 GB. A block above it needs the extension bits,
+ * which bcm_dma_rx_start checks; without them the driver receives by PIO. */
+#define DMA_SIZE  (4096 + BCM_RXD_N * BCM_RXBUF_SZ)
+#define DMA_TRIES 16
+
+static APTR dma_block(void)
+{
+    return IExec->AllocVecTags(DMA_SIZE, AVT_Type, MEMF_SHARED, AVT_Contiguous, TRUE, AVT_Lock, TRUE,
+                               AVT_Alignment, 4096, AVT_PhysicalAlignment, 4096, AVT_ClearWithValue, 0, TAG_DONE);
+}
+
+/* physical end of the block, 0 if any part is unmapped */
+static uint32 dma_block_end(APTR m)
+{
+    uint32 a = virt_to_phys(m), e = virt_to_phys((uint8 *)m + DMA_SIZE - 1);
+    return (a && e) ? e : 0;
+}
+
 static void dma_rx_alloc(struct AUnit *u)
 {
     struct bcm *b = &u->hw;
+    APTR rej[DMA_TRIES], fill[32];
+    uint32 nrej = 0, nfill = 0, i, end = 0;
+    BOOL high = FALSE;
+    char buf[8];
     uint8 *p;
-    uint32 i;
+
     if (!IMMU && !(IMMU = (struct MMUIFace *)IExec->GetInterface((struct Library *)IExec->Data.LibBase, "mmu", 1, NULL))) return;
-    if (!(u->dma_mem = IExec->AllocVecTags(4096 + BCM_RXD_N * BCM_RXBUF_SZ, AVT_Type, MEMF_SHARED, AVT_Contiguous, TRUE,
-                                           AVT_Lock, TRUE, AVT_Alignment, 4096, AVT_PhysicalAlignment, 4096,
-                                           AVT_ClearWithValue, 0, TAG_DONE)))
-        return;
-    p = u->dma_mem;
+
+    if (get_env("AIRPORT_DMAHIGH", buf, sizeof(buf)) && buf[0] == '1')
+    {
+        /* test: small blocks always come from low memory, big ones from higher up.
+         * Take 64 MB pieces until one starts above 1 GB and put the ring and the
+         * buffers in it (each 4K page is looked up on its own, so it need not be
+         * contiguous); the pieces below are given back. */
+        APTR big = NULL;
+        while (nfill < 32)
+        {
+            APTR m = IExec->AllocVecTags((64 << 20) + 4096, AVT_Type, MEMF_SHARED, AVT_Lock, TRUE, AVT_ClearWithValue, 0, TAG_DONE);
+            if (!m) break;
+            if (virt_to_phys(m) >= 0x40000000) { big = m; break; }
+            fill[nfill++] = m;
+        }
+        LOG("RX DMA test: %ld x 64 MB below 1 GB, piece above %s\n", nfill, big ? "found" : "not found");
+        if (big)
+        {
+            u->dma_mem = big;
+            end = virt_to_phys((uint8 *)big + DMA_SIZE + 4095);
+        }
+    }
+    else
+    {
+        for (i = 0; i < DMA_TRIES; i++)
+        {
+            if (!(u->dma_mem = dma_block())) break;
+            end = dma_block_end(u->dma_mem);
+            if (end && end < 0x40000000) break;              /* below 1 GB */
+            if (i == DMA_TRIES - 1 || !end) break;           /* keep the last one (or give up on unmapped) */
+            rej[nrej++] = u->dma_mem; u->dma_mem = NULL;
+        }
+    }
+    while (nrej) IExec->FreeVec(rej[--nrej]);
+    while (nfill) IExec->FreeVec(fill[--nfill]);
+    if (!u->dma_mem) return;
+    if (!end) { LOG("RX DMA: memory not mapped, using PIO\n"); goto fail; }
+
+    p = (uint8 *)(((uint32)u->dma_mem + 4095) & ~4095UL);   /* already aligned except in the test */
     b->rxd = (uint32 *)p;
     b->rxd_phys = virt_to_phys(p);
-    if (!b->rxd_phys || b->rxd_phys >= 0x40000000 || (b->rxd_phys & 4095)) goto fail;
+    if (b->rxd_phys & 4095) goto fail;
+    if (b->rxd_phys >= 0x40000000) high = TRUE;
     p += 4096;
     for (i = 0; i < BCM_RXD_N; i++, p += BCM_RXBUF_SZ)
     {
         b->rxb[i] = p;
         b->rxb_phys[i] = virt_to_phys(p);
-        if (!b->rxb_phys[i] || b->rxb_phys[i] + BCM_RXBUF_SZ > 0x40000000) goto fail;
+        if (!b->rxb_phys[i]) goto fail;
+        if (b->rxb_phys[i] >= 0x40000000) high = TRUE;
     }
-    LOG("RX DMA: ring %08lx (phys %08lx), %ld x %ld byte buffers\n", (uint32)b->rxd, b->rxd_phys, (uint32)BCM_RXD_N, (uint32)BCM_RXBUF_SZ);
+    b->rx_high = high;
+    LOG("RX DMA: ring %08lx (phys %08lx%s), %ld x %ld byte buffers\n", (uint32)b->rxd, b->rxd_phys,
+        high ? ", above 1 GB" : "", (uint32)BCM_RXD_N, (uint32)BCM_RXBUF_SZ);
     b->rx_dma = TRUE;
     return;
 fail:
-    LOG("RX DMA: memory above 1 GB or unmapped (phys %08lx), using PIO\n", b->rxd_phys);
     IExec->FreeVec(u->dma_mem); u->dma_mem = NULL; b->rxd = NULL;
 }
 

@@ -212,6 +212,7 @@ struct bcm {
 
     /* DMA receive (spec 802.11/DMA): set up by the caller before bcm_chip_up */
     BOOL rx_dma;
+    BOOL rx_high;                       /* some DMA memory above 1 GB: needs address extension */
     uint32 *rxd;                        /* descriptor ring (little endian control, address) */
     uint32 rxd_phys;
     uint8 *rxb[BCM_RXD_N];
@@ -315,7 +316,7 @@ void bcm_chip_down(struct bcm *b);      /* radio off, PSM stopped, core in reset
 #define RXHDR_WORDS 12                  /* PIO RX header on fw 666 (len word + 11) */
 int32 bcm_pio_rx(struct bcm *b, uint16 *hdr, uint8 *frame, uint32 max);   /* -1 none, <-1 error */
 int32 bcm_dma_rx(struct bcm *b, uint16 *hdr, uint8 *frame, uint32 max);   /* same, DMA ring */
-void bcm_dma_rx_start(struct bcm *b);
+BOOL bcm_dma_rx_start(struct bcm *b);
 void bcm_dma_rx_stop(struct bcm *b);
 
 static inline uint16 bcm_chan_freq(uint8 ch) { return ch == 14 ? 2484 : 2407 + 5 * ch; }

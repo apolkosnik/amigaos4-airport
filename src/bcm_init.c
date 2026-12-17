@@ -158,8 +158,11 @@ BOOL bcm_chip_up(struct bcm *b, struct bcm_fwset *fs, uint32 hf_extra)
     shm_wr16(b, SHM_ANTSWAP, 0xA);
     bcm_wr32(b, 0x100, 0x01000000);
     bcm_wr32(b, D11_MACCTL, (bcm_rd32(b, D11_MACCTL) & ~MACCTL_AP) | MACCTL_INFRA);
-    if (b->rx_dma) bcm_dma_rx_start(b);
-    else bcm_wr32(b, D11_DMA_RX0_CTL, 0x100);       /* direct FIFO (PIO) receive */
+    if (b->rx_dma && !bcm_dma_rx_start(b)) {
+        LOGF("RX DMA: memory above 1 GB and no address extension, using PIO\n");
+        b->rx_dma = FALSE;
+    }
+    if (!b->rx_dma) bcm_wr32(b, D11_DMA_RX0_CTL, 0x100);   /* direct FIFO (PIO) receive */
     shm_wr16(b, SHM_RXPADOFF, 0);
     shm_wr16(b, SHM_PRMAXTIME, 0);
     shm_wr16(b, 0x400, 0x8);
@@ -248,27 +251,42 @@ static void dc_flush(const void *p, uint32 len)
 
 /* Addresses the core puts on the backplane reach host memory through the PCI
  * core only with routing 1 in bits 31:30, "client mode translation (1GB)"
- * (spec 802.11/DMA, descriptor address field); bits 29:0 are the address. */
+ * (spec 802.11/DMA, descriptor address field); bits 29:0 are the address.
+ * Address bits 31:30 then go into the "address extension" bits 17:16 of the
+ * descriptor control word (buffers) and of the channel control word (ring),
+ * where the card has them: check by writing them and reading them back. */
 #define BCM_DMA_ROUTE 0x40000000
+#define DMA_ADDR(a)   (((a) & 0x3FFFFFFF) | BCM_DMA_ROUTE)
+#define DMA_EXT(a)    ((((a) >> 30) & 3) << 16)
 
 /* Spec "Receive DMA Initialization": every descriptor gets its 2K buffer (the
  * descriptors are never written by the chip), the last one ends the table.
  * Frame offset 30 leaves room for the RX header in front of the frame. All but
- * one descriptor are posted: the stop index is the first one not to be used. */
-void bcm_dma_rx_start(struct bcm *b)
+ * one descriptor are posted: the stop index is the first one not to be used.
+ * FALSE: the memory needs the address extension and the card has none. */
+BOOL bcm_dma_rx_start(struct bcm *b)
 {
     uint32 i;
+    if (b->rx_high) {
+        uint32 v;
+        bcm_wr32(b, D11_DMA_RX0_CTL, 0x30000);
+        v = bcm_rd32(b, D11_DMA_RX0_CTL);
+        bcm_wr32(b, D11_DMA_RX0_CTL, 0);
+        LOGF("RX DMA: address extension %s (%08lx)\n", (v & 0x30000) == 0x30000 ? "works" : "missing", v);
+        if ((v & 0x30000) != 0x30000) return FALSE;
+    }
     for (i = 0; i < BCM_RXD_N; i++) {
-        uint32 ctl = BCM_RXBUF_SZ | (i == BCM_RXD_N - 1 ? 0x10000000 : 0);
+        uint32 ctl = BCM_RXBUF_SZ | DMA_EXT(b->rxb_phys[i]) | (i == BCM_RXD_N - 1 ? 0x10000000 : 0);
         st_le32(&b->rxd[2 * i], ctl);
-        st_le32(&b->rxd[2 * i + 1], b->rxb_phys[i] | BCM_DMA_ROUTE);
+        st_le32(&b->rxd[2 * i + 1], DMA_ADDR(b->rxb_phys[i]));
         dc_flush(b->rxb[i], BCM_RXBUF_SZ);
     }
     dc_flush(b->rxd, BCM_RXD_N * 8);
     b->rx_cur = b->rx_skip = 0;
-    bcm_wr32(b, D11_DMA_RX0_CTL, (BCM_RX_FRAMEOFF << 1) | 0x400 | 1);   /* offset, overflow continue, enable */
-    bcm_wr32(b, D11_DMA_RX0_RING, b->rxd_phys | BCM_DMA_ROUTE);
+    bcm_wr32(b, D11_DMA_RX0_CTL, (BCM_RX_FRAMEOFF << 1) | 0x400 | 1 | DMA_EXT(b->rxd_phys));   /* offset, overflow continue, enable */
+    bcm_wr32(b, D11_DMA_RX0_RING, DMA_ADDR(b->rxd_phys));
     bcm_wr32(b, D11_DMA_RX0_INDEX, (BCM_RXD_N - 1) * 8);
+    return TRUE;
 }
 
 /* Spec "Reset Receiving DMA": control 0, wait (10 ms) until disabled */

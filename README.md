@@ -5,7 +5,7 @@ This is a SANA-II network driver for the original AirPort Extreme card
 in G4 Macs running AmigaOS 4.1. It works with the Roadshow TCP/IP stack
 and with WirelessManager, which handles WPA/WPA2 key negotiation.
 
-**Status:** experimental. Version 0.46 joins a WPA2-PSK (AES/CCMP)
+**Status:** experimental. Version 0.47 joins a WPA2-PSK (AES/CCMP)
 802.11g network, gets an address by DHCP and moves data in both
 directions on two machines: a Mac mini G4 and a 17" PowerBook G4
 (PowerBook5,7). Other networks and machines are untested.
@@ -89,9 +89,14 @@ optional.
 | `AIRPORT_ACI=0` | No adjacent channel interference mitigation (default on). |
 | `AIRPORT_PIO=1` | Receive by PIO instead of DMA. |
 | `AIRPORT_TRACE=1` | Log one line per received frame addressed to us (up to 2000 lines). |
+| `AIRPORT_DMAHIGH=1` | Test only: put the receive buffers above 1 GB, to check the PIO fallback. |
 
-The driver falls back to PIO receive by itself if the DMA memory is above
-the card's 1 GB reach or the card reports a DMA error.
+The card's DMA reaches only the first 1 GB of memory: the BCM4306 has no
+address extension bits (checked as the spec describes, by writing them and
+reading them back). The driver therefore keeps its receive buffers below
+1 GB, trying up to 16 allocations; small blocks come from low memory anyway,
+so this matters only on machines with more than 1 GB. If it gets no memory
+below 1 GB, or the card reports a DMA error, it receives by PIO instead.
 
 ## Performance
 

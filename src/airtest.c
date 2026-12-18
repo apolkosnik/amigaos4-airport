@@ -23,7 +23,7 @@ void *memcpy(void *d, const void *s, unsigned long n) { uint8 *p = d; const uint
 
 static BOOL copy_fn(APTR to, APTR from, ULONG n) { memcpy(to, from, n); return TRUE; }
 
-enum { ARG_SCAN, ARG_JOIN, ARG_WAIT, ARG_HOLD, ARG_COUNT };
+enum { ARG_SCAN, ARG_JOIN, ARG_WAIT, ARG_HOLD, ARG_OFFLINE, ARG_COUNT };
 
 static void print_net(struct TagItem *t)
 {
@@ -63,7 +63,7 @@ int32 _start(STRPTR argstr, int32 arglen, struct ExecBase *sysbase)
     IExec = (struct ExecIFace *)sysbase->MainInterface;
     if (!(DOSBase = IExec->OpenLibrary("dos.library", 50))) return RETURN_FAIL;
     if (!(IDOS = (struct DOSIFace *)IExec->GetInterface(DOSBase, "main", 1, NULL))) return RETURN_FAIL;
-    if (!(rda = IDOS->ReadArgs("SCAN/S,JOIN/K,WAIT/N,HOLD/N", args, NULL))) { IDOS->PrintFault(IDOS->IoErr(), "airtest"); goto out; }
+    if (!(rda = IDOS->ReadArgs("SCAN/S,JOIN/K,WAIT/N,HOLD/N,OFFLINE/N", args, NULL))) { IDOS->PrintFault(IDOS->IoErr(), "airtest"); goto out; }
 
     if (!(port = IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE))) goto out;
     if (!(req = IExec->AllocSysObjectTags(ASOT_IOREQUEST, ASOIOR_Size, sizeof(struct IOSana2Req), ASOIOR_ReplyPort, port, TAG_DONE))) goto out;
@@ -72,6 +72,20 @@ int32 _start(STRPTR argstr, int32 arglen, struct ExecBase *sysbase)
     if (IExec->OpenDevice("networks/airport.device", 0, (struct IORequest *)req, 0))
     { IDOS->Printf("OpenDevice failed: %ld\n", (LONG)req->ios2_Req.io_Error); goto out; }
     open = TRUE;
+
+    if (args[ARG_OFFLINE])
+    {
+        /* take the interface offline for n seconds (the radio parks), then back online */
+        LONG secs = *(LONG *)args[ARG_OFFLINE];
+        req->ios2_Req.io_Command = S2_OFFLINE;
+        IExec->DoIO((struct IORequest *)req);
+        IDOS->Printf("S2_OFFLINE: %ld/%ld, waiting %ld s\n", (LONG)req->ios2_Req.io_Error, req->ios2_WireError, secs);
+        IDOS->Delay(secs * 50);
+        req->ios2_Req.io_Command = S2_ONLINE;
+        IExec->DoIO((struct IORequest *)req);
+        IDOS->Printf("S2_ONLINE: %ld/%ld\n", (LONG)req->ios2_Req.io_Error, req->ios2_WireError);
+        rc = RETURN_OK;
+    }
 
     if (args[ARG_SCAN])
     {

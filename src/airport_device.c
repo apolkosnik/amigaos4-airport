@@ -53,8 +53,8 @@
 
 #define DEVNAME   "airport.device"
 #define VERSION   0
-#define REVISION  51
-#define VSTRING   "airport.device 0.51 (17.12.2026)"
+#define REVISION  52
+#define VSTRING   "airport.device 0.52 (17.12.2026)"
 
 #define ETH_HLEN       14
 #define ETH_MTU        1500
@@ -218,6 +218,7 @@ struct AUnit
     uint32 beac_on, last_alive, last_null;
     uint32 idle_since;                  /* ms; radio off when idle long enough */
     uint32 d_rx, d_dup;                 /* data frames to us, duplicates dropped (log) */
+    uint32 d_grp, d_grp_out;            /* group data frames from our AP, delivered (log) */
 
     uint8 rxbuf[2400], txframe[2400], txbuf[2600], ethbuf[1600], fragbuf[2400];
     uint16 rxhdr[RXHDR_WORDS];
@@ -1407,6 +1408,7 @@ static void rx_data(struct AUnit *u, uint8 *f, uint32 len)
     frag = seq & 0x0F;
     sn = seq >> 4;
     if (!is_group(f + 4)) u->d_rx++;
+    else u->d_grp++;
     if (!is_group(f + 4))                             /* group frames are never retried */
     {
         if ((f[1] & 0x08) && seq == u->last_seq) { u->d_dup++; return; }  /* retry of a frame we have */
@@ -1512,6 +1514,7 @@ static void rx_data(struct AUnit *u, uint8 *f, uint32 len)
     e[12] = type >> 8; e[13] = type & 0xFF;
     memcpy(e + 14, p, plen);
     if (type == 0x888E) LOG("EAPOL in, %ld bytes%s\n", plen, prot ? (STRPTR)" (protected)" : (STRPTR)"");
+    if (is_group(e)) u->d_grp_out++;
     deliver(u, e, ETH_HLEN + plen);
 }
 
@@ -2214,9 +2217,20 @@ static void main_loop(struct AUnit *u)
             if (u->now - last_report >= 10000)
             {
                 last_report = u->now;
+                struct Opener *o, *onx;
+                struct Node *nd;
+                uint32 nw = 0, nr = 0, narp = 0;
+                for (nd = (struct Node *)u->pending_writes.mlh_Head; nd->ln_Succ; nd = nd->ln_Succ) nw++;
+                FOR_LIST(&u->openers, o, onx)
+                {
+                    struct IOSana2Req *r, *rnx;
+                    FOR_LIST(&o->read_list, r, rnx) { nr++; if (r->ios2_PacketType == 0x0806) narp++; }
+                }
                 LOG("[%ld s] state %ld, irqs %ld, tx ok %ld noack %ld, rx %ld (data to us %ld, dup %ld), bad %ld\n",
                     u->now / 1000, (int32)u->jstate, u->irq_count, u->tx_ok, u->tx_noack,
                     u->stats.PacketsReceived, u->d_rx, u->d_dup, u->stats.BadData);
+                LOG("  sent %ld, writes waiting %ld; group in %ld out %ld; unclaimed %ld; reads queued %ld (ARP %ld)\n",
+                    u->stats.PacketsSent, nw, u->d_grp, u->d_grp_out, u->stats.UnknownTypesReceived, nr, narp);
                 if (u->jstate == J_RUN && !u->rc_fixed)
                 {
                     uint32 i;

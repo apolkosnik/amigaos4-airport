@@ -53,8 +53,8 @@
 
 #define DEVNAME   "airport.device"
 #define VERSION   0
-#define REVISION  52
-#define VSTRING   "airport.device 0.52 (17.12.2026)"
+#define REVISION  53
+#define VSTRING   "airport.device 0.53 (30.12.2026)"
 
 #define ETH_HLEN       14
 #define ETH_MTU        1500
@@ -84,6 +84,8 @@ struct Opener
     struct MinList event_list;
     struct MinList mgmt_list;
     APTR rx_copy, tx_copy;
+    struct Hook *hook;            /* S2_SANA2HOOK: native code, or NULL */
+    BOOL hook_rx, hook_tx;        /* the methods it knows */
     BOOL prom;
 };
 
@@ -375,9 +377,51 @@ static void fire_event(struct AUnit *u, ULONG ev)
 
 typedef BOOL (*native_copy_fn)(APTR to, APTR from, ULONG n);
 
-/* SANA-II buffer functions are 68k unless proven native (see gmac.device) */
-static BOOL buf_copy(APTR fn, APTR to, APTR from, ULONG n)
+/* The AmigaOS 4 way: one hook for all buffer functions, told by the message
+   which one is meant. Roadshow's is PowerPC code, so that the emulator is
+   out of it. As in gmac.device 0.11. */
+typedef ULONG (*native_hook_fn)(struct Hook *hook, APTR object, APTR message);
+
+static void set_hook(struct Opener *o, struct IOSana2Req *r)
 {
+    struct Sana2Hook *h = r->ios2_Data;
+    const Tag *m;
+
+    o->hook = NULL;
+    o->hook_rx = o->hook_tx = FALSE;
+    if (!h) { reply(r, 0, 0); return; }                 /* back to the functions */
+    if (r->ios2_DataLength < sizeof(*h) || !h->s2h_Methods || !h->s2h_Hook.h_Entry)
+    { reply(r, S2ERR_BAD_ARGUMENT, S2WERR_GENERIC_ERROR); return; }
+    if (!IExec->IsNative((APTR)h->s2h_Hook.h_Entry))    /* no gain: keep the functions */
+    { reply(r, S2ERR_NOT_SUPPORTED, S2WERR_GENERIC_ERROR); return; }
+    for (m = h->s2h_Methods; *m != TAG_DONE; m++)
+    {
+        if (*m == S2_CopyToBuff) o->hook_rx = TRUE;
+        else if (*m == S2_CopyFromBuff) o->hook_tx = TRUE;
+    }
+    o->hook = &h->s2h_Hook;
+    LOG("native buffer copy hook %08lx (receive %ld, send %ld)\n",
+        (ULONG)h->s2h_Hook.h_Entry, (LONG)o->hook_rx, (LONG)o->hook_tx);
+    reply(r, 0, 0);
+}
+
+/* SANA-II buffer functions are 68k unless proven native (see gmac.device) */
+static BOOL buf_copy(struct Opener *o, BOOL rx, APTR to, APTR from, ULONG n)
+{
+    APTR fn = rx ? o->rx_copy : o->tx_copy;
+
+    if (o->hook && (rx ? o->hook_rx : o->hook_tx))
+    {
+        struct SANA2CopyHookMsg m;
+        m.schm_Method = rx ? S2_CopyToBuff : S2_CopyFromBuff;
+        m.schm_MsgSize = sizeof(m);
+        m.schm_To = to;
+        m.schm_From = from;
+        m.schm_Size = n;
+        /* the hook's object is the request's ios2_Data, the packet: the
+           hook takes that end of the copy from here, not from the message */
+        return ((native_hook_fn)o->hook->h_Entry)(o->hook, rx ? to : from, &m) != 0;
+    }
     if (IExec->IsNative(fn))
         return ((native_copy_fn)fn)(to, from, n) != 0;
     return IExec->EmulateTags(fn, ET_RegisterA0, to, ET_RegisterA1, from, ET_RegisterD0, n, TAG_DONE) != 0;
@@ -401,7 +445,7 @@ static void fill_read(struct Opener *o, struct IOSana2Req *r, uint8 *frame, uint
     if (bcast) r->ios2_Req.io_Flags |= SANA2IOF_BCAST;
     else if (frame[0] & 1) r->ios2_Req.io_Flags |= SANA2IOF_MCAST;
 
-    if (buf_copy(o->rx_copy, r->ios2_Data, data, dlen)) reply(r, 0, 0);
+    if (buf_copy(o, TRUE, r->ios2_Data, data, dlen)) reply(r, 0, 0);
     else reply(r, S2ERR_NO_RESOURCES, S2WERR_BUFF_ERROR);
 }
 
@@ -789,7 +833,7 @@ static BOOL tx_data(struct AUnit *u, const uint8 *dst, uint16 type, const uint8 
     f[n++] = 0xAA; f[n++] = 0xAA; f[n++] = 0x03;
     f[n++] = 0; f[n++] = 0; f[n++] = 0;
     f[n++] = type >> 8; f[n++] = type & 0xFF;
-    if (o) { if (!buf_copy(o->tx_copy, f + n, (APTR)data, dlen)) { *bad = TRUE; return TRUE; } }
+    if (o) { if (!buf_copy(o, FALSE, f + n, (APTR)data, dlen)) { *bad = TRUE; return TRUE; } }
     else memcpy(f + n, data, dlen);
     n += dlen;
     if (u->ptk.set && u->ptk.type == S2ENC_CCMP) n = ccmp_encrypt(&u->ptk.aes, 0, ++u->tx_pn, f, n);
@@ -1550,7 +1594,7 @@ static const UWORD supported_cmds[] = {
     S2_GETSPECIALSTATS, S2_GETGLOBALSTATS, S2_ONEVENT, S2_READORPHAN,
     S2_ONLINE, S2_OFFLINE, S2_ADDMULTICASTADDRESSES, S2_DELMULTICASTADDRESSES,
     S2_GETSIGNALQUALITY, S2_GETNETWORKS, S2_SETOPTIONS, S2_SETKEY, S2_GETNETWORKINFO,
-    S2_READMGMT, S2_WRITEMGMT, NSCMD_DEVICEQUERY, 0
+    S2_READMGMT, S2_WRITEMGMT, S2_SANA2HOOK, NSCMD_DEVICEQUERY, 0
 };
 
 static BOOL try_write(struct AUnit *u, struct IOSana2Req *r)
@@ -1562,7 +1606,7 @@ static BOOL try_write(struct AUnit *u, struct IOSana2Req *r)
         uint8 tmp[ETH_MAXFRAME];
         uint32 len = r->ios2_DataLength;
         if (len < ETH_HLEN || len > ETH_MAXFRAME) { reply(r, S2ERR_MTU_EXCEEDED, S2WERR_GENERIC_ERROR); return TRUE; }
-        if (!buf_copy(o->tx_copy, tmp, r->ios2_Data, len)) { reply(r, S2ERR_NO_RESOURCES, S2WERR_BUFF_ERROR); return TRUE; }
+        if (!buf_copy(o, FALSE, tmp, r->ios2_Data, len)) { reply(r, S2ERR_NO_RESOURCES, S2WERR_BUFF_ERROR); return TRUE; }
         if (!tx_data(u, tmp, (tmp[12] << 8) | tmp[13], tmp + ETH_HLEN, len - ETH_HLEN, NULL, &bad)) return FALSE;
     }
     else
@@ -1925,6 +1969,10 @@ static void dispatch(struct AUnit *u, struct IOSana2Req *r)
         if (!tx_frame(u, r->ios2_Data, r->ios2_DataLength, RATE_CCK_1M, RATE_CCK_1M, TK_MGMT))
             reply(r, S2ERR_NO_RESOURCES, S2WERR_GENERIC_ERROR);
         else reply(r, 0, 0);
+        break;
+
+    case S2_SANA2HOOK:
+        set_hook(o, r);
         break;
 
     case CMD_FLUSH:

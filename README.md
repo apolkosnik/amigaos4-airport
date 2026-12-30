@@ -9,6 +9,10 @@ and with WirelessManager, which handles WPA/WPA2 key negotiation.
 802.11g network, gets an address by DHCP and moves data in both
 directions on two machines: a Mac mini G4 and a 17" PowerBook G4
 (PowerBook5,7). Other networks and machines are untested.
+Version 0.53 copies packets through the native hook that Roadshow offers
+(`S2_SANA2HOOK`) instead of its 68k functions; tested on the PowerBook for a
+few minutes at 54 Mbit/s: files identical both ways, 940 full packets a second
+received (1.4 MB/s).
 
 What it does:
 
